@@ -139,6 +139,14 @@ priv fn why_json_with_names(
 @derive(std.Json)
 pub struct FaultJson { pub stage: str, pub item: str, priv why: WhyJson, pub notes: Vec<str>, pub blocked_callers: u32 }
 
+pub fn fault_json_with_names(
+    f: blood.drive_core.Fault,
+    ctx: Option<DiagSpanContext>,
+    names: blood.drive_core.SlotNames,
+) -> FaultJson {
+    fault_json_of_peers_named(f, ctx, names, Map.new())
+}
+
 priv fn fault_json_of_peers_named(
     f: blood.drive_core.Fault,
     ctx: Option<DiagSpanContext>,

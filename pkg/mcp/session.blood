@@ -358,6 +358,39 @@ pub fn Session.feed(mut s: Session, message: [u8]) -> Option<Event> {
     }
 }
 
+/// Feeds an already-parsed inbound JSON-RPC request into `s`, avoiding redundant decoding
+/// when the transport layer has already parsed and validated the envelope.
+pub fn Session.feed_request(mut s: Session, move request: jsonrpc.Request) -> Option<Event> {
+    handle_request(mut s, move request)
+}
+
+/// Feeds an already-parsed inbound JSON-RPC notification into `s`, avoiding redundant decoding
+/// when the transport layer has already parsed and validated the envelope.
+pub fn Session.feed_notification(
+    mut s: Session,
+    move notification: jsonrpc.Notification,
+) -> Option<Event> {
+    handle_notification(mut s, move notification)
+}
+
+/// Resets transient per-request state so an idle stateless `2026-07-28` session can be
+/// reused without cloning its `Session.Config` or `Catalog`.
+pub fn Session.reset_stateless(mut s: Session) {
+    s.phase = .Uninitialized
+    s.saw_modern = false
+    s.capabilities = Capabilities {}
+    s.log_level = match s.config.logging {
+        .Disabled => .None,
+        .Enabled(initial) => .Some(initial),
+    }
+    s.next_call_raw = 1
+    s.pending.clear()
+    s.cancelled.clear()
+    s.outbound.clear()
+    s.outbound_bytes = 0
+    s.queued_list_changed = 0
+}
+
 /// Queues a `-32600` reply for a message rejected by the transport as oversized.
 ///
 /// Omits `"id"` once `2025-11-25` is negotiated or a modern request has been seen; otherwise emits

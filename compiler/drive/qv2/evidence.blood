@@ -14,6 +14,7 @@ pub struct V2Report {
     pub evaluated: str
     pub roots: str
     pub diagnostics: Vec<str>
+    pub items: Vec<blood.diag.FaultJson> = []
     pub causes: str
     pub answers: str
     pub defs: u64
@@ -73,18 +74,25 @@ priv fn qv2_refusal(
         return qv2_render_non_json_refusal(fault, capture.delta, fmt, errors, cascade)
     }
     let messages: Vec<str> = []
+    let items: Vec<blood.diag.FaultJson> = []
     let causes: Vec<Vec<u8>> = []
     if fault is .Rejected(rows) {
         let order = qv2_sort_rejected(rows, capture.delta)
         for entry in move order {
             let f = rows[entry.index]
-            causes.push(blood_core.packed(blood.drive_core.Fault.rejected(.Load, f.path, f.diags)))
+            let item = blood.drive_core.Fault.rejected(.Load, f.path, f.diags)
+            let ctx = load_context(capture.delta, f.path)
+            let names = blood.diag.ctx_names(ctx)
+            items.push(blood.diag.fault_json_with_names(item, ctx, names))
+            causes.push(blood_core.packed(item))
             messages.push(entry.sort.text)
         }
     } else if fault is .Duplicate(name) {
         let label = blood.declared_join(name.ns, name.label)
         let who = "${name.pkg}:$label"
         let item = blood.drive_core.build_fault_word(.Load, who, "'$who' is claimed twice or against the wrong branch", blood.Code.DuplicateDefinition)
+        let names = blood.diag.ctx_names(.None)
+        items.push(blood.diag.fault_json_with_names(item, .None, names))
         causes.push(blood_core.packed(item))
         messages.push(blood.diag.render_fault(item, .Compact))
     }
@@ -104,7 +112,7 @@ priv fn qv2_refusal(
     blood.diag.Rendered.json(V2Report {
         route: "query-v2", cold: request.mode is .Cold, ok: false, stage: "load", packages: [], bindings: "",
         head: qv2_hex(pin.head.root), generation: pin.generation.value, evaluated: qv2_hex(pin.head.root)
-        roots: qv2_hex(roots), diagnostics: messages, causes: qv2_hex(refusals), answers: qv2_hex(answers)
+        roots: qv2_hex(roots), diagnostics: messages, items, causes: qv2_hex(refusals), answers: qv2_hex(answers)
         defs: 0, records: 0, rechecked: 0, producers: 0, pages: 0, rebuilds: 0, seal_hit: false
         peak_rss_bytes: std.perf.peak_rss_bytes() ?? 0
     }, 1u8)
@@ -178,21 +186,39 @@ priv struct VerdictRow {
     priv frame: Option<blood.diag.DiagFrame>
 }
 
-/// The JSON report's diagnostic lines, sorted in source order; `.None` when a fault cannot be decoded.
-priv fn qv2_messages(issues: [blood.query.QueryIssue], contexts: Map<blood_core.DefId, blood.diag.DiagSpanContext>) -> Option<Vec<str>> {
-    let rows: Vec<DiagSortKey> = []
+priv struct StructuredDiagRow {
+    priv sort: DiagSortKey
+    priv item: blood.diag.FaultJson
+}
+
+/// The JSON report's diagnostic lines and structured fault items, sorted in source order;
+/// `.None` when a fault cannot be decoded.
+priv fn qv2_messages_with_items(issues: [blood.query.QueryIssue], contexts: Map<blood_core.DefId, blood.diag.DiagSpanContext>) -> Option<(Vec<str>, Vec<blood.diag.FaultJson>)> {
+    let rows: Vec<StructuredDiagRow> = []
     for issue in blood.query.reported_issues(issues) {
         let groups = qv2_diagnostic_groups(issue) ?? return .None
         let context = contexts.get_cloned(issue.member)
         let names = blood.diag.ctx_names(context)
         for group in groups {
             let line = blood.diag.render_fault_with_names(group, context, names, .Compact)
-            rows.push(qv2_diag_sort_key(blood.diag.fault_source_location(group, context), move line))
+            let sort = qv2_diag_sort_key(blood.diag.fault_source_location(group, context), move line)
+            let item = blood.diag.fault_json_with_names(group, context, names)
+            rows.push(StructuredDiagRow { sort, item })
         }
     }
-    rows.sort_by(|a: DiagSortKey, b: DiagSortKey| -> std.Ordering { qv2_cmp_diag_sort_key(a, b) })
+    rows.sort_by(|a: StructuredDiagRow, b: StructuredDiagRow| -> std.Ordering { qv2_cmp_diag_sort_key(a.sort, b.sort) })
     let messages: Vec<str> = Vec.with_capacity(rows.len())
-    for row in move rows { messages.push(row.text) }
+    let items: Vec<blood.diag.FaultJson> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        messages.push(row.sort.text)
+        items.push(move row.item)
+    }
+    .Some((messages, items))
+}
+
+/// The JSON report's diagnostic lines, sorted in source order; `.None` when a fault cannot be decoded.
+priv fn qv2_messages(issues: [blood.query.QueryIssue], contexts: Map<blood_core.DefId, blood.diag.DiagSpanContext>) -> Option<Vec<str>> {
+    let (messages, _) = qv2_messages_with_items(issues, contexts) ?? return .None
     .Some(messages)
 }
 
@@ -726,12 +752,12 @@ priv fn qv2_delta_access_evidence(
     evidence_apply_base_delta(fd, file_len, tail_offset, move hdr, move dirty, cs, coverage, 0)
 }
 
-priv fn qv2_report(e: QueryEvidence, generation: u64, evaluated: blood_core.ContentDigest, cold: bool, records: u64, move diagnostics: Vec<str>, stats: blood.query.QueryStats) -> V2Report {
+priv fn qv2_report(e: QueryEvidence, generation: u64, evaluated: blood_core.ContentDigest, cold: bool, records: u64, move diagnostics: Vec<str>, stats: blood.query.QueryStats, move items: Vec<blood.diag.FaultJson> = []) -> V2Report {
     V2Report {
         route: "query-v2", stage: "check", peak_rss_bytes: std.perf.peak_rss_bytes() ?? 0
         packages: e.packages.clone(), bindings: qv2_hex(e.bindings)
         cold, ok: e.obs.accepted, head: qv2_hex(e.obs.head.root), generation, evaluated: qv2_hex(evaluated)
-        roots: qv2_hex(e.obs.roots), diagnostics, causes: qv2_hex(e.obs.diagnostics), answers: qv2_hex(e.obs.projections)
+        roots: qv2_hex(e.obs.roots), diagnostics, items, causes: qv2_hex(e.obs.diagnostics), answers: qv2_hex(e.obs.projections)
         defs: e.defs, records: if e.obs.accepted { records } else { 0 }
         rechecked: stats.checks, producers: stats.producers, pages: stats.pages, rebuilds: stats.rebuilds
         seal_hit: stats.seal_hit, work: stats.work
@@ -1214,7 +1240,7 @@ pub fn qv2_json_with_output(mut cs: blood.query.QuerySession, records: u64, requ
         ((clean_ws && cs.result.stats.install_fault is .None) || clean_scoped_committed) {
         let _ = (try std.sys.Fs.remove(evidence_base_file(request.cache_dir).path)).ok()
     }
-    let messages = qv2_messages(cs.result.issues.view_of(), contexts) ?? return blood.diag.Rendered { text: "error: malformed query diagnostic\n", code: 2u8 }
+    let (messages, items) = qv2_messages_with_items(cs.result.issues.view_of(), contexts) ?? return blood.diag.Rendered { text: "error: malformed query diagnostic\n", code: 2u8 }
     let e = QueryEvidence {
         key: if clean_scoped && output is .None { pin_key } else { qv2_evidence_key(cs.result.evaluated, request) },
         obs: move obs, defs: count, packages: names.packages, bindings: names.bindings,
@@ -1240,7 +1266,7 @@ pub fn qv2_json_with_output(mut cs: blood.query.QuerySession, records: u64, requ
     work.evidence_members_read += ev_members_read
     work.evidence_products_read += ev_products_read
     stats.work = work
-    let report = qv2_report(e, cs.result.owner.generation.value, cs.result.evaluated.fence.head.root, request.mode is .Cold, records, move messages, stats)
+    let report = qv2_report(e, cs.result.owner.generation.value, cs.result.evaluated.fence.head.root, request.mode is .Cold, records, move messages, stats, move items)
     qv2_report_json(move report, e.obs.exit_code, failures)
 }
 

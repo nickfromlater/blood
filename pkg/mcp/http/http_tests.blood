@@ -1333,3 +1333,87 @@ test "Server.request_id and Server.with_session bridge stateless, legacy, and li
     assert std.text.from_utf8_lossy(leg_json).contains(r#""ok":1"#)
     assert srv.finish_stream(listen_sid)
 }
+
+test "stateless 2026-07-28 session pool reuses sessions cleanly and fences set_catalog across in-flight calls" {
+    let tool_v1 = mcp.Tool.new("alpha", "v1", mcp.Schema.empty_object())
+    let cat_v1 = mcp.Catalog.new(tools: [move tool_v1])?
+    let srv = Server.new(
+        Server.Config {
+            session: mcp.Session.Config.new("pool-srv", "1.0.0"),
+            origin: .AllowAny,
+        },
+        move cat_v1,
+    )?
+
+    // Pool starts seeded with 1 validated session; sequential immediate & tool calls reuse it.
+    let call_alpha = std.bytes.of_str(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"alpha","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+    )
+    let o1 = srv.handle(Request {
+        method: .Post,
+        headers: modern_headers("tools/call", .Some("alpha")),
+        body: call_alpha.clone(),
+    })?
+    let .Some(s1) = o1.stream_id else { assert false; return }
+    assert srv.reply_tool(s1, mcp.Tool.Result.text("one")) is .Queued
+    let .Some(j1) = srv.take_json_reply(s1) else { assert false; return }
+    assert std.text.from_utf8_lossy(j1).contains(r#""text":"one""#)
+    assert srv.idle_modern.len() == 1
+
+    // Concurrent calls with identical JSON-RPC ID 1 remain isolated and both return to pool.
+    let c1 = srv.handle(Request {
+        method: .Post,
+        headers: modern_headers("tools/call", .Some("alpha")),
+        body: call_alpha.clone(),
+    })?
+    let c2 = srv.handle(Request {
+        method: .Post,
+        headers: modern_headers("tools/call", .Some("alpha")),
+        body: call_alpha.clone(),
+    })?
+    let .Some(cs1) = c1.stream_id else { assert false; return }
+    let .Some(cs2) = c2.stream_id else { assert false; return }
+    assert cs1 != cs2
+    assert srv.reply_tool(cs1, mcp.Tool.Result.text("first")) is .Queued
+    assert srv.reply_tool(cs2, mcp.Tool.Result.text("second")) is .Queued
+    let .Some(cj1) = srv.take_json_reply(cs1) else { assert false; return }
+    let .Some(cj2) = srv.take_json_reply(cs2) else { assert false; return }
+    assert std.text.from_utf8_lossy(cj1).contains(r#""text":"first""#)
+    assert std.text.from_utf8_lossy(cj2).contains(r#""text":"second""#)
+    assert srv.idle_modern.len() == 2
+
+    // Start an in-flight call on v1, swap catalog to v2 mid-flight, then finish the v1 call:
+    // catalog_gen fencing must drop the stale v1 session rather than pooling it!
+    let inflight = srv.handle(Request {
+        method: .Post,
+        headers: modern_headers("tools/call", .Some("alpha")),
+        body: call_alpha,
+    })?
+    let .Some(isid) = inflight.stream_id else { assert false; return }
+    let tool_v2 = mcp.Tool.new("beta", "v2", mcp.Schema.empty_object())
+    let cat_v2 = mcp.Catalog.new(tools: [move tool_v2])?
+    srv.set_catalog(move cat_v2)
+    assert srv.idle_modern.len() == 0
+
+    assert srv.reply_tool(isid, mcp.Tool.Result.text("stale-done")) is .Queued
+    let .Some(ij) = srv.take_json_reply(isid) else { assert false; return }
+    assert std.text.from_utf8_lossy(ij).contains(r#""text":"stale-done""#)
+    // Stale v1 session was NOT returned to the v2 pool.
+    assert srv.idle_modern.len() == 0
+
+    // Subsequent tools/list sees ONLY v2 ("beta"), never stale v1 ("alpha").
+    let list_body = std.bytes.of_str(
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+    )
+    let list_out = srv.handle(Request {
+        method: .Post,
+        headers: modern_headers("tools/list"),
+        body: list_body,
+    })?
+    assert list_out.response.status == 200
+    let .Json { bytes: list_bytes } = list_out.response.body else { assert false; return }
+    let list_text = std.text.from_utf8_lossy(list_bytes)
+    assert list_text.contains(r#""name":"beta""#)
+    assert !list_text.contains(r#""name":"alpha""#)
+    assert srv.idle_modern.len() == 1
+}

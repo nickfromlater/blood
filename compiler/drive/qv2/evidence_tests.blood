@@ -997,10 +997,15 @@ test "blood check emits diagnostics in source order (3, 5, 9) across TTY, compac
         let js_out = qv2_run(CliInvocation { db: db.clone(), branch: "main", format: .Json, cmd: .Check { names: [] } }, root, mut lib, id, mut prof)?
         assert js_out.code == 1u8
         let rep = std.json.decode<V2Report>(std.text.trim(js_out.text))?
-        assert !rep.ok && rep.diagnostics.len() == 3u64
+        assert !rep.ok && rep.diagnostics.len() == 3u64 && rep.items.len() == 3u64
         assert rep.diagnostics[0].contains("ord.blood:3:") && rep.diagnostics[0].contains("(ord.zebra)")
         assert rep.diagnostics[1].contains("ord.blood:5:") && rep.diagnostics[1].contains("(ord.apple)")
         assert rep.diagnostics[2].contains("ord.blood:9:") && rep.diagnostics[2].contains("ord.local_view") && rep.diagnostics[2].contains("[access] rejected view_escapes")
+        assert rep.items[0].stage == "check" && rep.items[0].item == "ord.zebra"
+        assert rep.items[1].stage == "check" && rep.items[1].item == "ord.apple"
+        assert rep.items[2].stage == "access" && rep.items[2].item == "ord:ord.local_view"
+        let item2_json = std.json.encode(rep.items[2])
+        assert item2_json.contains(r#""code":"view_escapes""#) && item2_json.contains(r#""file":"ord.blood""#) && item2_json.contains(r#""line":9"#)
     }
 }
 

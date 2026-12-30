@@ -31,8 +31,10 @@ priv struct LegacySession {
     priv last_seen_ns: u64
 }
 
+priv const MAX_IDLE_MODERN_SESSIONS: u64 = 32
+
 priv enum StreamKind {
-    Stateless { session: mcp.Session, call_id: mcp.CallId }
+    Stateless { session: mcp.Session, call_id: mcp.CallId, catalog_gen: u64 }
     LegacyCall { session_id: str, call_id: mcp.CallId }
     LegacyListen { session_id: str }
 }
@@ -84,8 +86,10 @@ priv enum CallOpResult {
 pub struct Server {
     priv config: Server.Config
     priv catalog: mcp.Catalog
+    priv catalog_gen: u64
     priv sessions: std.BTreeMap<str, LegacySession>
     priv streams: std.BTreeMap<u64, StreamEntry>
+    priv idle_modern: Vec<mcp.Session>
     priv next_stream_id: u64
 }
 
@@ -110,15 +114,17 @@ pub fn Server.new(move config: Server.Config, move catalog: mcp.Catalog) -> Serv
     require_positive_cfg(config.max_stream_buffer_bytes, "max_stream_buffer_bytes")?
     let cfg = move config
     cfg.session.max_message_bytes = cfg.max_message_bytes
-    // Validate the embedded mcp.Session.Config eagerly.
-    let _ = mcp.Session.new(cfg.session.clone(), catalog.clone()) catch {
+    // Validate the embedded mcp.Session.Config eagerly and seed the stateless session pool.
+    let initial_session = mcp.Session.new(cfg.session.clone(), catalog.clone()) catch {
         err => fail Error { kind: .InvalidConfig, message: err.message },
     }
     Server {
         config: cfg,
         catalog,
+        catalog_gen: 0,
         sessions: std.BTreeMap.new(),
         streams: std.BTreeMap.new(),
+        idle_modern: [move initial_session],
         next_stream_id: 1,
     }
 }
@@ -137,6 +143,8 @@ pub fn Server.stream_count(s: Server) -> u64 {
 /// emitted `*/list_changed` notifications to one open legacy `GET` stream per session.
 pub fn Server.set_catalog(mut s: Server, move catalog: mcp.Catalog) {
     s.catalog = catalog
+    s.catalog_gen += 1
+    s.idle_modern.clear()
     let keys = s.sessions.keys_cloned()
     for i in 0..keys.len() {
         let sid = keys[i].clone()
@@ -222,12 +230,16 @@ pub fn Server.handle(
 /// slot.
 pub fn Server.disconnect(mut s: Server, stream_id: u64) -> Option<mcp.CallId> {
     let .Some(entry) = s.streams.remove(stream_id) else { return .None }
-    if entry.finished {
-        return .None
-    }
+    let was_finished = entry.finished
     match move entry.kind {
-        .Stateless { call_id, .. } => .Some(call_id),
+        .Stateless { session, call_id, catalog_gen } => {
+            return_modern_session(mut s, move session, catalog_gen)
+            if was_finished { .None } else { .Some(call_id) }
+        }
         .LegacyCall { session_id, call_id } => {
+            if was_finished {
+                return .None
+            }
             cancel_legacy_session_call(mut s, session_id, call_id)
             .Some(call_id)
         }
@@ -239,10 +251,17 @@ pub fn Server.disconnect(mut s: Server, stream_id: u64) -> Option<mcp.CallId> {
 /// its `mcp.Session` so its in-flight slot is freed). Returns `true` if the stream existed.
 pub fn Server.finish_stream(mut s: Server, stream_id: u64) -> bool {
     let .Some(entry) = s.streams.remove(stream_id) else { return false }
-    if !entry.finished {
-        if entry.kind is .LegacyCall { session_id, call_id } {
-            cancel_legacy_session_call(mut s, session_id, call_id)
+    let was_finished = entry.finished
+    match move entry.kind {
+        .Stateless { session, catalog_gen, .. } => {
+            return_modern_session(mut s, move session, catalog_gen)
         }
+        .LegacyCall { session_id, call_id } => {
+            if !was_finished {
+                cancel_legacy_session_call(mut s, session_id, call_id)
+            }
+        }
+        .LegacyListen => (),
     }
     true
 }
@@ -271,6 +290,8 @@ pub fn Server.take_stream_frames(mut s: Server, stream_id: u64) -> StreamFrames 
     }
     if !finished {
         s.streams.insert(stream_id, move e)
+    } else if move e.kind is .Stateless { session, catalog_gen, .. } {
+        return_modern_session(mut s, move session, catalog_gen)
     }
     StreamFrames { bytes, finished }
 }
@@ -284,6 +305,9 @@ pub fn Server.take_json_reply(mut s: Server, stream_id: u64) -> Option<Vec<u8>> 
     let e = move entry
     if e.finished && !e.saw_notification {
         if std.mem.replace(mut e.raw_reply, .None) is .Some(raw) {
+            if move e.kind is .Stateless { session, catalog_gen, .. } {
+                return_modern_session(mut s, move session, catalog_gen)
+            }
             return .Some(move raw)
         }
     }
@@ -412,7 +436,7 @@ pub fn Server.with_session<R>(
     }
     let max_buf = s.config.max_stream_buffer_bytes
     match e.kind {
-        .Stateless { call_id, .. } => {
+        .Stateless { call_id, catalog_gen, .. } => {
             let .Stateless { session, .. } = move e.kind else { return .None }
             let sess = move session
             let sse_buf = move e.sse_buf
@@ -423,7 +447,7 @@ pub fn Server.with_session<R>(
             defer {
                 let frames = sess.take_outbound()
                 let next = StreamEntry {
-                    kind: .Stateless { session: move sess, call_id },
+                    kind: .Stateless { session: move sess, call_id, catalog_gen },
                     sse_buf: move sse_buf,
                     raw_reply: move raw_reply,
                     saw_notification,
@@ -503,13 +527,13 @@ priv fn run_call_op(
     let e = move entry
     let max_buf = s.config.max_stream_buffer_bytes
     match e.kind {
-        .Stateless { call_id, .. } => {
+        .Stateless { call_id, catalog_gen, .. } => {
             let .Stateless { session, .. } = move e.kind else { return .Missing }
             let sess = move session
             let res = try exec_call_op(mut sess, call_id, move op)
             let frames = sess.take_outbound()
             let next = StreamEntry {
-                kind: .Stateless { session: move sess, call_id },
+                kind: .Stateless { session: move sess, call_id, catalog_gen },
                 sse_buf: e.sse_buf,
                 raw_reply: e.raw_reply,
                 saw_notification: e.saw_notification,
@@ -613,8 +637,8 @@ priv fn handle_post(
         )),
         .Single(item) => match move item {
             .Invalid { id, error } => simple_outcome(json_error_response(400, id, omit, error)),
-            .Notification(note) => handle_post_notification(mut s, req, note, now_ns),
-            .Request(rpc_req) => handle_post_request(mut s, req, rpc_req, now_ns, new_session_id)?,
+            .Notification(note) => handle_post_notification(mut s, req, move note, now_ns),
+            .Request(rpc_req) => handle_post_request(mut s, req, move rpc_req, now_ns, new_session_id)?,
         },
     }
 }
@@ -622,7 +646,7 @@ priv fn handle_post(
 priv fn handle_post_notification(
     mut s: Server,
     req: Request,
-    note: jsonrpc.Notification,
+    move note: jsonrpc.Notification,
     now_ns: u64,
 ) -> Outcome {
     let hdr_ver = match parse_version_header(req.headers, jsonrpc.Id.null(), true) {
@@ -686,7 +710,7 @@ priv fn handle_post_notification(
         s.sessions.insert(sid, move l)
         return Outcome { response: move resp, closed_streams: closed }
     }
-    let event = l.session.feed(req.body)
+    let event = l.session.feed_notification(move note)
     let frames = l.session.take_outbound()
     s.sessions.insert(sid.clone(), move l)
     let _ = route_legacy_outbound(mut s, sid, move frames)
@@ -701,7 +725,7 @@ priv fn handle_post_notification(
 priv fn handle_post_request(
     mut s: Server,
     req: Request,
-    rpc_req: jsonrpc.Request,
+    move rpc_req: jsonrpc.Request,
     now_ns: u64,
     new_session_id: Option<str>,
 ) -> Outcome fails { Error } {
@@ -727,11 +751,11 @@ priv fn handle_post_request(
     }
 
     if meta_ver is .Some || is_modern_hdr || s.config.era is .ModernOnly {
-        return handle_modern_request(mut s, req, rpc_req, hdr_ver, meta_ver, now_ns)
+        return handle_modern_request(mut s, req, move rpc_req, hdr_ver, meta_ver, now_ns)
     }
 
     if rpc_req.method == "initialize" {
-        return handle_legacy_initialize(mut s, req, rpc_req, hdr_ver, now_ns, new_session_id)?
+        return handle_legacy_initialize(mut s, req, move rpc_req, hdr_ver, now_ns, new_session_id)?
     }
 
     if hdr_ver is .Some(hv) && mcp.Version.parse(hv) is .None {
@@ -742,13 +766,13 @@ priv fn handle_post_request(
             mcp.unsupported_protocol_version(hv),
         ))
     }
-    handle_legacy_request(mut s, req, rpc_req, now_ns)
+    handle_legacy_request(mut s, req, move rpc_req, now_ns)
 }
 
 priv fn handle_modern_request(
     mut s: Server,
     req: Request,
-    rpc_req: jsonrpc.Request,
+    move rpc_req: jsonrpc.Request,
     hdr_ver: Option<str>,
     meta_ver: Option<str>,
     now_ns: u64,
@@ -821,7 +845,7 @@ priv fn handle_modern_request(
         return simple_outcome(header_mismatch_response(rpc_req.id, msg))
     }
 
-    let .Some(session) = make_session(s) else {
+    let .Some(session) = take_modern_session(mut s) else {
         return simple_outcome(json_error_response(
             500,
             rpc_req.id,
@@ -829,10 +853,14 @@ priv fn handle_modern_request(
             jsonrpc.RpcError.internal_error("failed to initialize session"),
         ))
     }
-    let event = session.feed(req.body)
+    let session_gen = s.catalog_gen
+    let req_id = rpc_req.id.clone()
+    let has_client_caps = has_meta_client_capabilities(rpc_req.params)
+    let event = session.feed_request(move rpc_req)
     let frames = session.take_outbound()
     if take_immediate_reply(move frames) is .Some(reply_bytes) {
-        let status = modern_immediate_status(reply_bytes, rpc_req.params)
+        return_modern_session(mut s, move session, session_gen)
+        let status = modern_immediate_status_with_caps(reply_bytes, has_client_caps)
         return Outcome {
             response: json_response(status, move reply_bytes, .None),
             event,
@@ -842,15 +870,19 @@ priv fn handle_modern_request(
         if event_call_id(ev) is .Some(call_id) {
             let closed: Vec<u64> = []
             if !ensure_stream_capacity(mut s, now_ns, mut closed) {
+                return_modern_session(mut s, move session, session_gen)
                 return Outcome {
-                    response: too_many_streams_response(rpc_req.id, true),
+                    response: too_many_streams_response(req_id, true),
                     closed_streams: closed,
                 }
             }
             let stream_id = alloc_stream_id(mut s)
             s.streams.insert(
                 stream_id,
-                new_stream_entry(.Stateless { session: move session, call_id }, true),
+                new_stream_entry(
+                    .Stateless { session: move session, call_id, catalog_gen: session_gen },
+                    true,
+                ),
             )
             return Outcome {
                 response: sse_response(stream_id),
@@ -859,15 +891,17 @@ priv fn handle_modern_request(
                 closed_streams: closed,
             }
         }
+        return_modern_session(mut s, move session, session_gen)
         return Outcome { response: empty_response(202), event: .Some(move ev) }
     }
+    return_modern_session(mut s, move session, session_gen)
     simple_outcome(empty_response(202))
 }
 
 priv fn handle_legacy_initialize(
     mut s: Server,
     req: Request,
-    rpc_req: jsonrpc.Request,
+    move rpc_req: jsonrpc.Request,
     hdr_ver: Option<str>,
     now_ns: u64,
     new_session_id: Option<str>,
@@ -929,7 +963,7 @@ priv fn handle_legacy_initialize(
             closed_streams: closed,
         }
     }
-    let event = session.feed(req.body)
+    let event = session.feed_request(move rpc_req)
     let frames = session.take_outbound()
     let reply_bytes = take_immediate_reply(move frames) ?? []
     let negotiated: Option<mcp.Version> = match session.phase() {
@@ -959,7 +993,7 @@ priv fn handle_legacy_initialize(
 priv fn handle_legacy_request(
     mut s: Server,
     req: Request,
-    rpc_req: jsonrpc.Request,
+    move rpc_req: jsonrpc.Request,
     now_ns: u64,
 ) -> Outcome {
     let sid = match require_session_id_header(req.headers, rpc_req.id, false) {
@@ -976,7 +1010,8 @@ priv fn handle_legacy_request(
         s.sessions.insert(sid, move l)
         return Outcome { response: move resp, closed_streams: closed }
     }
-    let event = l.session.feed(req.body)
+    let req_id = rpc_req.id.clone()
+    let event = l.session.feed_request(move rpc_req)
     let frames = l.session.take_outbound()
     s.sessions.insert(sid.clone(), move l)
 
@@ -1005,7 +1040,7 @@ priv fn handle_legacy_request(
             if !ensure_stream_capacity(mut s, now_ns, mut closed) {
                 cancel_legacy_session_call(mut s, sid, call_id)
                 return Outcome {
-                    response: too_many_streams_response(rpc_req.id, omit),
+                    response: too_many_streams_response(req_id, omit),
                     closed_streams: closed,
                 }
             }
@@ -1250,6 +1285,22 @@ priv fn make_session(s: Server) -> Option<mcp.Session> {
         .Ok(sess) => .Some(sess),
         .Err(_) => .None,
     }
+}
+
+priv fn take_modern_session(mut s: Server) -> Option<mcp.Session> {
+    if (try s.idle_modern.pop()) is .Ok(sess) {
+        return .Some(move sess)
+    }
+    make_session(s)
+}
+
+priv fn return_modern_session(mut s: Server, move session: mcp.Session, gen: u64) {
+    if gen != s.catalog_gen || s.idle_modern.len() >= MAX_IDLE_MODERN_SESSIONS {
+        return
+    }
+    let sess = move session
+    sess.reset_stateless()
+    s.idle_modern.push(move sess)
 }
 
 priv fn is_expired(last_seen_ns: u64, now_ns: u64, ttl_ns: u64) -> bool {
@@ -1497,11 +1548,11 @@ priv fn modern_reply_status(reply_bytes: [u8]) -> u16 {
     }
 }
 
-priv fn modern_immediate_status(reply_bytes: [u8], params: Option<str>) -> u16 {
+priv fn modern_immediate_status_with_caps(reply_bytes: [u8], has_client_caps: bool) -> u16 {
     let .Some(code) = reply_error_code(reply_bytes) else { return 200 }
     // Missing or non-object required _meta fields must return HTTP 400; other -32602 errors
     // (such as SEP-2164 resource-not-found) stay in-band on HTTP 200.
-    if code == -32602 && !has_meta_client_capabilities(params) {
+    if code == -32602 && !has_client_caps {
         return 400
     }
     modern_error_status(code)
