@@ -205,6 +205,67 @@ pub fn Server.finish_http_response(mut s: Server, move resp: Response) -> http.R
     to_http_response(move resp)
 }
 
+/// Zero-body-copy synchronous `pkg/http` handler for `Server`.
+///
+/// Modern `2026-07-28` `POST` requests parse `req.body_bytes()` directly and invoke `on_event`
+/// against a pooled `mcp.Session` on the stack without allocating a `BTreeMap` stream entry or
+/// copying the request body. Legacy `2025-*` sessions, `GET`, and `DELETE` fall back transparently
+/// to `Server.handle_http` + `Server.finish_http_response`.
+pub fn Server.handle_http_sync(
+    mut s: Server,
+    req: http.Request,
+    on_event: (mut mcp.Session, move mcp.Event) -> (),
+) -> http.Response needs { std.sys.Clock, std.sys.Random } fails { Error, std.os.Errno } {
+    let omit = default_omit_null_id(s.config.era)
+    if req.head.header_count.to_u64() > s.config.max_headers
+        || req.head.headers.len.to_u64() > s.config.max_header_bytes
+    {
+        return to_http_response(json_error_response(
+            431,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg("Request Header Fields Too Large"),
+        ))
+    }
+    let body_view = req.body_bytes()
+    if body_view.len() > s.config.max_message_bytes {
+        return to_http_response(json_error_response(
+            413,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg("Payload Too Large"),
+        ))
+    }
+    let method = from_http_method(req.method())
+    if method is .Post {
+        let headers = match try extract_http_headers(req) {
+            .Ok(hs) => hs,
+            .Err(_) => return to_http_response(json_error_response(
+                400,
+                jsonrpc.Id.null(),
+                omit,
+                jsonrpc.RpcError.invalid_request_msg("Bad Request: malformed header"),
+            )),
+        }
+        if s.handle_sync(method, headers.view_of(), body_view, on_event) is .Some(resp) {
+            return match move resp.body {
+                .Json { bytes } if resp.headers.is_empty() => {
+                    http.Response.bytes(resp.status, move bytes).with_content_type("application/json")
+                }
+                other => to_http_response(Response { status: resp.status, headers: resp.headers, body: move other }),
+            }
+        }
+    }
+    let outcome = s.handle_http(req)?
+    let Outcome { response, event, stream_id, .. } = move outcome
+    if move event is .Some(ev) {
+        if stream_id is .Some(sid) {
+            dispatch_stream_event(mut s, sid, move ev, on_event)
+        }
+    }
+    s.finish_http_response(move response)
+}
+
 /// Registers `POST`, `GET`, and `DELETE` on `path` in `b` using three distinct route IDs
 /// (`http.RouterBuilder` rejects duplicate route IDs across methods).
 pub fn register_routes(

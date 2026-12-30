@@ -269,6 +269,38 @@ priv fn split_outside_quotes(s: str, sep: u8) -> Vec<str> {
     out
 }
 
+/// Zero-allocation fast path for the common MCP Streamable HTTP `Accept` headers
+/// (`application/json, text/event-stream`, `text/event-stream, application/json`, or `*/*`),
+/// falling back to the full RFC 9110 media-range / q-value evaluator for anything else.
+priv fn accepts_json_and_sse(headers: [Header]) -> bool {
+    let accept_idx: Option<u64> = .None
+    let accept_count: u64 = 0
+    for i in 0..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, "accept") {
+            accept_idx = .Some(i)
+            accept_count += 1
+            if accept_count > 1 {
+                break
+            }
+        }
+    }
+    if accept_count == 1 {
+        if accept_idx is .Some(idx) {
+            let v = trim_ows(headers[idx].value)
+            if std.text.eq_ignore_ascii_case(v, "application/json, text/event-stream")
+                || std.text.eq_ignore_ascii_case(v, "text/event-stream, application/json")
+                || std.text.eq_ignore_ascii_case(v, "application/json,text/event-stream")
+                || std.text.eq_ignore_ascii_case(v, "text/event-stream,application/json")
+                || v == "*/*"
+            {
+                return true
+            }
+        }
+    }
+    accepts_media_type(headers, "application", "json")
+        && accepts_media_type(headers, "text", "event-stream")
+}
+
 priv fn accepts_media_type(headers: [Header], want_type: str, want_sub: str) -> bool {
     let best_spec: u8 = 0
     let best_q: u64 = 0
@@ -434,13 +466,39 @@ priv fn is_supported_param_type(prop_type: str) -> bool {
     prop_type == "string" || prop_type == "integer" || prop_type == "boolean"
 }
 
+priv fn schema_may_have_mcp_header(schema_bytes: [u8]) -> bool {
+    let n = schema_bytes.len()
+    let needle = "x-mcp-header"
+    let m = needle.len()
+    for i in 0..n {
+        let b = schema_bytes[i]
+        // Any backslash could encode `x-mcp-header` via JSON `\uXXXX` escapes; fall back to full scan.
+        if b == '\\' {
+            return true
+        }
+        if b == 'x' && i + m <= n {
+            let matched = for j in 1..m {
+                if schema_bytes[i + j] != needle.byte(j) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn collect_param_headers(
     schema_bytes: [u8],
     prefix: [str],
     depth: u64,
     mut out: Vec<ParamHeaderSpec>,
 ) {
-    if depth >= MAX_SCHEMA_PROP_DEPTH {
+    if depth >= MAX_SCHEMA_PROP_DEPTH || !schema_may_have_mcp_header(schema_bytes) {
         return
     }
     let .Some(props_raw) = json_last_field_slice(schema_bytes, "properties") else { return }

@@ -1417,3 +1417,44 @@ test "stateless 2026-07-28 session pool reuses sessions cleanly and fences set_c
     assert !list_text.contains(r#""name":"alpha""#)
     assert srv.idle_modern.len() == 1
 }
+
+test "Server.handle_sync handles 2026-07-28 tool calls and SSE progress with zero stream-map churn" {
+    let tool = mcp.Tool.new("echo", "echo", mcp.Schema.empty_object())
+    let cat = mcp.Catalog.new(tools: [move tool])?
+    let srv = Server.new(
+        Server.Config {
+            session: mcp.Session.Config.new("sync-srv", "1.0.0"),
+            origin: .AllowAny,
+        },
+        move cat,
+    )?
+    let body = std.bytes.of_str(
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"progressToken":"pt1"}}}"#,
+    )
+    let hs = modern_headers("tools/call", .Some("echo"))
+    // 1. Plain JSON reply
+    let .Some(r1) = srv.handle_sync(.Post, hs.view_of(), body.view_of()) { mut sess, move ev =>
+        if move ev is .CallTool { call } {
+            let _ = sess.reply_tool(call.id, mcp.Tool.Result.text("fast-sync"))
+        }
+    } else { assert false; return }
+    assert r1.status == 200
+    let .Json { bytes: j1 } = r1.body else { assert false; return }
+    assert std.text.from_utf8_lossy(j1).contains("fast-sync")
+    assert srv.stream_count() == 0
+    assert srv.idle_modern.len() == 1
+
+    // 2. Progress notification upgrades response to SSE cleanly
+    let .Some(r2) = srv.handle_sync(.Post, hs.view_of(), body.view_of()) { mut sess, move ev =>
+        if move ev is .CallTool { call } {
+            let _ = sess.notify_progress(call.id, mcp.Progress { progress: 1.0, total: .Some(1.0) })
+            let _ = sess.reply_tool(call.id, mcp.Tool.Result.text("done-sse"))
+        }
+    } else { assert false; return }
+    assert r2.status == 200
+    let .Sse { initial: s2, .. } = r2.body else { assert false; return }
+    let s2_text = std.text.from_utf8_lossy(s2)
+    assert s2_text.contains("notifications/progress") && s2_text.contains("done-sse")
+    assert srv.stream_count() == 0
+    assert srv.idle_modern.len() == 1
+}

@@ -222,6 +222,312 @@ pub fn Server.handle(
     }
 }
 
+/// Zero-body-copy, zero-stream-map fast path for synchronous `2026-07-28` HTTP `POST` requests.
+///
+/// Validates headers, parses `body` in place, runs `on_event` directly against a pooled stateless
+/// `mcp.Session` without allocating a `BTreeMap` stream entry, and returns the completed
+/// `Response` (`application/json` when no notifications were emitted, or `text/event-stream`
+/// otherwise). Returns `.None` for non-`POST` or legacy handshake-era requests so callers can fall
+/// back to `Server.handle` + `Server.finish_http_response`.
+pub fn Server.handle_sync(
+    mut s: Server,
+    method: Method,
+    headers: [Header],
+    body: [u8],
+    on_event: (mut mcp.Session, move mcp.Event) -> (),
+) -> Option<Response> {
+    if !(method is .Post) {
+        return .None
+    }
+    let omit = default_omit_null_id(s.config.era)
+    if !headers_within_limits(headers, s.config.max_headers, s.config.max_header_bytes) {
+        return .Some(json_error_response(
+            431,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg("Request Header Fields Too Large"),
+        ))
+    }
+    if !origin_allowed(headers, s.config.origin) {
+        return .Some(json_error_response(
+            403,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg("Forbidden: invalid Origin header"),
+        ))
+    }
+    if !host_allowed(headers, s.config.allowed_hosts, s.config.origin) {
+        return .Some(json_error_response(
+            403,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg("Forbidden: invalid Host header"),
+        ))
+    }
+    if body.len() > s.config.max_message_bytes {
+        return .Some(json_error_response(
+            413,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg("message exceeds max_message_bytes"),
+        ))
+    }
+    if !has_json_content_type(headers) {
+        return .Some(json_error_response(
+            415,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg(
+                "Unsupported Media Type: Content-Type must be application/json",
+            ),
+        ))
+    }
+    if !accepts_json_and_sse(headers) {
+        return .Some(json_error_response(
+            406,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg(
+                "Not Acceptable: Accept must include application/json and text/event-stream",
+            ),
+        ))
+    }
+    let options = jsonrpc.Options {
+        max_payload_bytes: s.config.max_message_bytes,
+        max_batch_len: 0,
+    }
+    let incoming = match try jsonrpc.parse_incoming_bytes_with(body, options) {
+        .Ok(v) => v,
+        .Err(err) => {
+            let rpc_err = if err.kind is .ParseError {
+                jsonrpc.RpcError.parse_error()
+            } else {
+                jsonrpc.RpcError.invalid_request_msg(err.message)
+            }
+            return .Some(json_error_response(400, jsonrpc.Id.null(), omit, rpc_err))
+        }
+    }
+    let rpc_req = match move incoming {
+        .Batch => return .Some(json_error_response(
+            400,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg("batch requests are not supported"),
+        )),
+        .Single(.Invalid { id, error }) => return .Some(json_error_response(400, id, omit, error)),
+        .Single(.Notification(_)) => return .None,
+        .Single(.Request(r)) => r,
+    }
+    let hdr_ver = match parse_version_header(headers, rpc_req.id, true) {
+        .Ok(v) => v,
+        .Err(resp) => return .Some(move resp),
+    }
+    let meta_ver: Option<str> = match extract_meta_protocol_version(rpc_req.params) {
+        .Absent => .None,
+        .Str { value } => .Some(value),
+        .Invalid => return .Some(json_error_response(
+            400,
+            rpc_req.id,
+            true,
+            jsonrpc.RpcError.invalid_params(
+                "params._meta[\"io.modelcontextprotocol/protocolVersion\"] must be a string",
+            ),
+        )),
+    }
+    let is_modern_hdr = match hdr_ver {
+        .Some(v) => is_modern_version(v),
+        .None => false,
+    }
+    if !(meta_ver is .Some || is_modern_hdr || s.config.era is .ModernOnly) {
+        return .None
+    }
+    match meta_ver {
+        .Some(mv) => {
+            match hdr_ver {
+                .Some(hv) if hv != mv => {
+                    return .Some(header_mismatch_response(
+                        rpc_req.id,
+                        "Header mismatch: MCP-Protocol-Version does not match _meta",
+                    ))
+                }
+                .None if s.config.require_standard_headers is .Strict => {
+                    return .Some(header_mismatch_response(
+                        rpc_req.id,
+                        "Header mismatch: missing required MCP-Protocol-Version header",
+                    ))
+                }
+                _ => (),
+            }
+            if !is_modern_version(mv) {
+                return .Some(json_error_response(
+                    400,
+                    rpc_req.id,
+                    true,
+                    mcp.unsupported_protocol_version(mv),
+                ))
+            }
+        }
+        .None => {
+            if hdr_ver is .Some(hv) {
+                if !is_modern_version(hv) {
+                    return .Some(json_error_response(
+                        400,
+                        rpc_req.id,
+                        true,
+                        mcp.unsupported_protocol_version(hv),
+                    ))
+                }
+            } else if s.config.require_standard_headers is .Strict {
+                return .Some(header_mismatch_response(
+                    rpc_req.id,
+                    "Header mismatch: missing required MCP-Protocol-Version header",
+                ))
+            }
+            return .Some(json_error_response(
+                400,
+                rpc_req.id,
+                true,
+                jsonrpc.RpcError.invalid_params(
+                    "missing params._meta[\"io.modelcontextprotocol/protocolVersion\"]",
+                ),
+            ))
+        }
+    }
+    if validate_modern_headers(
+        headers,
+        rpc_req.method,
+        rpc_req.params,
+        s.config.require_standard_headers,
+        s.config.extra_name_mappings,
+        s.catalog,
+    ) is .Some(msg)
+    {
+        return .Some(header_mismatch_response(rpc_req.id, msg))
+    }
+    let .Some(session) = take_modern_session(mut s) else {
+        return .Some(json_error_response(
+            500,
+            rpc_req.id,
+            true,
+            jsonrpc.RpcError.internal_error("failed to initialize session"),
+        ))
+    }
+    let session_gen = s.catalog_gen
+    let has_client_caps = has_meta_client_capabilities(rpc_req.params)
+    let event = session.feed_request(move rpc_req)
+    let immediate_frames = session.take_outbound()
+    if take_immediate_reply(move immediate_frames) is .Some(reply_bytes) {
+        return_modern_session(mut s, move session, session_gen)
+        let status = modern_immediate_status_with_caps(reply_bytes, has_client_caps)
+        return .Some(Response { status, headers: [], body: .Json { bytes: move reply_bytes } })
+    }
+    let .Some(ev) = move event else {
+        return_modern_session(mut s, move session, session_gen)
+        return .Some(empty_response(202))
+    }
+    if event_call_id(ev) is .Some(call_id) {
+        on_event(mut session, move ev)
+        let frames = session.take_outbound()
+        return_modern_session(mut s, move session, session_gen)
+        let saw_note = false
+        let raw_reply: Option<Vec<u8>> = .None
+        let sse_buf: Vec<u8> = []
+        for frame in move frames {
+            match frame.kind {
+                .Reply { call } if call == call_id => {
+                    raw_reply = .Some(std.bytes.Bytes.into_vec(move frame.bytes))
+                }
+                .CallNotification { call } if call == call_id => {
+                    saw_note = true
+                    if (try format_sse_message(frame.bytes.view_of())) is .Ok(framed) {
+                        sse_buf.append_move(move framed)
+                    }
+                }
+                _ => (),
+            }
+        }
+        if !saw_note {
+            if move raw_reply is .Some(raw) {
+                let status = modern_reply_status(raw)
+                return .Some(Response { status, headers: [], body: .Json { bytes: move raw } })
+            }
+            return .Some(empty_response(202))
+        }
+        if move raw_reply is .Some(raw) {
+            let framed = format_sse_message(raw) catch {
+                Error { .. } => {
+                    let fallback = json_error_bytes(
+                        jsonrpc.Id.null(),
+                        true,
+                        jsonrpc.RpcError.internal_error("response contained embedded newline"),
+                    )
+                    format_sse_message(fallback) ?? []
+                }
+            }
+            sse_buf.append_move(move framed)
+        }
+        return .Some(Response {
+            status: 200,
+            headers: [
+                Header { name: "Cache-Control", value: "no-cache" },
+                Header { name: "X-Accel-Buffering", value: "no" },
+            ],
+            body: .Sse { stream_id: 0, initial: move sse_buf },
+        })
+    }
+    on_event(mut session, move ev)
+    return_modern_session(mut s, move session, session_gen)
+    .Some(empty_response(202))
+}
+
+/// Package-private helper invoking `on_event` against the underlying `mcp.Session` of `stream_id`
+/// without nesting closures (used by `Server.handle_http_sync` on legacy fallback paths).
+priv fn dispatch_stream_event(
+    mut s: Server,
+    stream_id: u64,
+    move ev: mcp.Event,
+    on_event: (mut mcp.Session, move mcp.Event) -> (),
+) {
+    let .Some(entry) = s.streams.remove(stream_id) else { return }
+    let e = move entry
+    if e.finished {
+        s.streams.insert(stream_id, move e)
+        return
+    }
+    let max_buf = s.config.max_stream_buffer_bytes
+    match e.kind {
+        .Stateless { call_id, catalog_gen, .. } => {
+            let .Stateless { session, .. } = move e.kind else { return }
+            let sess = move session
+            on_event(mut sess, move ev)
+            let frames = sess.take_outbound()
+            let next = StreamEntry {
+                kind: .Stateless { session: move sess, call_id, catalog_gen },
+                sse_buf: e.sse_buf,
+                raw_reply: e.raw_reply,
+                saw_notification: e.saw_notification,
+                finished: e.finished,
+                omit_null_id: e.omit_null_id,
+            }
+            let _ = apply_call_frames(mut next, call_id, move frames, max_buf)
+            s.streams.insert(stream_id, move next)
+        }
+        .LegacyCall { session_id, .. } => {
+            let sid = session_id.clone()
+            s.streams.insert(stream_id, move e)
+            let .Some(ls) = s.sessions.remove(sid) else { return }
+            let l = move ls
+            on_event(mut l.session, move ev)
+            let frames = l.session.take_outbound()
+            s.sessions.insert(sid.clone(), move l)
+            let _ = route_legacy_outbound(mut s, sid, move frames)
+        }
+        .LegacyListen => {
+            s.streams.insert(stream_id, move e)
+        }
+    }
+}
+
 /// Removes an active stream on client disconnect and returns the cancelled `mcp.CallId` when the
 /// stream represented an in-flight, unreplied request.
 ///
@@ -599,9 +905,7 @@ priv fn handle_post(
             ),
         ))
     }
-    if !accepts_media_type(req.headers, "application", "json")
-        || !accepts_media_type(req.headers, "text", "event-stream")
-    {
+    if !accepts_json_and_sse(req.headers) {
         return simple_outcome(json_error_response(
             406,
             jsonrpc.Id.null(),
@@ -1521,7 +1825,24 @@ priv fn is_modern_stream(s: Server, id: u64) -> bool {
     }
 }
 
+priv fn bytes_start_with(haystack: [u8], prefix: str) -> bool {
+    let m = prefix.len()
+    if haystack.len() < m {
+        return false
+    }
+    for i in 0..m {
+        if haystack[i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn reply_error_code(reply_bytes: [u8]) -> Option<i64> {
+    // Fast path: standard JSON-RPC success replies begin with `{"jsonrpc":"2.0","result":`.
+    if bytes_start_with(reply_bytes, "{\"jsonrpc\":\"2.0\",\"result\":") {
+        return .None
+    }
     let .Some(err_raw) = json_last_field_slice(reply_bytes, "error") else { return .None }
     let .Some(code_raw) = json_last_field_slice(err_raw, "code") else { return .None }
     let cur = std.json.Cursor.new(code_raw)
