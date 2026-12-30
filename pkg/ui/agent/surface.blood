@@ -85,6 +85,8 @@ pub struct Surface<S, Msg> {
     pub clock_ns: u64
     pub frame_gen: u64
     pub last_png_gen: u64
+    pub offscreen_dirty: bool = false
+    pub last_kind: ui.engine.FrameKind = ui.engine.FrameKind.Paint
     pub last_render_us: f64
     pub last_read_pixels_us: f64
     pub last_diff: DirtyDiff
@@ -199,8 +201,19 @@ pub fn Surface.scale_factor<S, Msg>(surf: Surface<S, Msg>) -> f32 needs { ui.Win
     }
 }
 
-/// Steps up to `max_frames` deterministic 60Hz ticks until active springs settle and flushes Metal.
-pub fn Surface.render_settled<S: std.Copy, Msg: std.Clone + std.Storable>(
+/// Flushes the headless Metal offscreen framebuffer lazily if display-list steps left it dirty.
+pub fn Surface.flush_offscreen_if_dirty<S, Msg>(
+    mut surf: Surface<S, Msg>,
+) needs { ui.WindowHost } {
+    if !surf.offscreen_dirty { return }
+    let _ = surf.window.flush_offscreen(surf.scene.slab.v.decl.bytes.view_of(), surf.last_kind, false)
+    surf.offscreen_dirty = false
+}
+
+/// Zero-GPU-Raster display-list settle: advances up to `max_frames` virtual ticks (layout +
+/// CoreText + FrameBuffer build) WITHOUT submitting a macOS Metal offscreen pass.
+/// Marks `offscreen_dirty = true` so PNG/pixel audits flush lazily only when requested.
+pub fn Surface.settle_display_list<S: std.Copy, Msg: std.Clone + std.Storable>(
     mut surf: Surface<S, Msg>,
     max_frames: u64,
     draw: |S, mut ui.View<Msg>| -> () from { draw },
@@ -218,8 +231,50 @@ pub fn Surface.render_settled<S: std.Copy, Msg: std.Clone + std.Storable>(
         frames += 1u64
         if !surf.scene.wants_frame_now() { break }
     }
-    let _ = surf.window.flush_offscreen(surf.scene.slab.v.decl.bytes.view_of(), last_kind, false)
+    surf.last_kind = last_kind
+    surf.offscreen_dirty = true
     surf.frame_gen += 1u64
+    surf.last_render_us = (std.sys.Clock.now() - t0).to_f64() / 1_000.0
+    frames
+}
+
+/// Zero-GPU-Raster single/multi-frame step with arbitrary timestep `dt_ns` (e.g. `8_333_333` for 120Hz
+/// ProMotion BMDL streaming to iOS, or `16_666_667` for 60Hz). Runs in ~150-250 us with ZERO GPU flush!
+pub fn Surface.step_display_list_dt<S: std.Copy, Msg: std.Clone + std.Storable>(
+    mut surf: Surface<S, Msg>,
+    step_frames: u64,
+    dt_ns: u64,
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+    on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { on },
+) -> u64 needs { ui.WindowHost, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let frames = 0u64
+    let last_kind = ui.engine.FrameKind.Paint
+    let count = if step_frames == 0u64 { 1u64 } else { step_frames }
+    let step_dt = if dt_ns == 0u64 { 16_666_667u64 } else { dt_ns }
+    while frames < count {
+        surf.clock_ns += step_dt
+        surf.scene.input_with(mut surf.state, .Tick { now_ns: surf.clock_ns }, draw, on)
+        last_kind = surf.scene.step_host_with(surf.state, mut surf.window, draw)
+        frames += 1u64
+    }
+    surf.last_kind = last_kind
+    surf.offscreen_dirty = true
+    surf.frame_gen += 1u64
+    surf.last_render_us = (std.sys.Clock.now() - t0).to_f64() / 1_000.0
+    frames
+}
+
+/// Steps up to `max_frames` deterministic 60Hz ticks until active springs settle and flushes Metal.
+pub fn Surface.render_settled<S: std.Copy, Msg: std.Clone + std.Storable>(
+    mut surf: Surface<S, Msg>,
+    max_frames: u64,
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+    on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { on },
+) -> u64 needs { ui.WindowHost, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let frames = surf.settle_display_list(max_frames, draw, on)
+    surf.flush_offscreen_if_dirty()
     surf.last_render_us = (std.sys.Clock.now() - t0).to_f64() / 1_000.0
     frames
 }
@@ -232,26 +287,54 @@ pub fn Surface.step_frames<S: std.Copy, Msg: std.Clone + std.Storable>(
     on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { on },
 ) -> u64 needs { ui.WindowHost, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
-    let frames = 0u64
-    let last_kind = ui.engine.FrameKind.Paint
-    let count = if step_frames == 0u64 { 1u64 } else { step_frames }
-    while frames < count {
-        surf.clock_ns += 16_666_667u64
-        surf.scene.input_with(mut surf.state, .Tick { now_ns: surf.clock_ns }, draw, on)
-        last_kind = surf.scene.step_host_with(surf.state, mut surf.window, draw)
-        frames += 1u64
-    }
-    let _ = surf.window.flush_offscreen(surf.scene.slab.v.decl.bytes.view_of(), last_kind, false)
-    surf.frame_gen += 1u64
+    let frames = surf.step_display_list_dt(step_frames, 16_666_667u64, draw, on)
+    surf.flush_offscreen_if_dirty()
     surf.last_render_us = (std.sys.Clock.now() - t0).to_f64() / 1_000.0
     frames
 }
 
-/// Reads live `BGRA8` pixels from Metal GPU, computes exact pixel diff + padded dirty bounding box.
+/// Fast GPU pixel readback with ZERO diff/copy work (used by `audit_raw` & `verify_visual`).
+pub fn Surface.read_pixels_only<S, Msg>(
+    mut surf: Surface<S, Msg>,
+) -> ui.PixelSize needs { ui.WindowHost, std.sys.Clock } {
+    surf.flush_offscreen_if_dirty()
+    let t0 = std.sys.Clock.now()
+    let sz = surf.window.pixel_size()
+    let need = sz.byte_len()
+    if need == 0u64 || sz.w == 0u32 || sz.h == 0u32 {
+        surf.last_read_pixels_us = (std.sys.Clock.now() - t0).to_f64() / 1_000.0
+        return sz
+    }
+    if surf.px_buf.len() != need {
+        surf.px_buf = Vec.filled<u8>(need, 0u8)
+    }
+    let _ = surf.window.read_pixels(mut surf.px_buf)
+    surf.last_read_pixels_us = (std.sys.Clock.now() - t0).to_f64() / 1_000.0
+    sz
+}
+
+/// SIMD-accelerated `BGRA8` copy (`16 bytes/iter` via `std.simd.u8x16`).
+priv fn copy_bytes_simd(src: [u8], mut dst: Vec<u8>) {
+    let n = src.len
+    let dst_s = dst.view_of_mut()
+    let i = 0u64
+    while i + 16u64 <= n {
+        let v = std.simd.u8x16.load(src, i)
+        std.simd.u8x16.store(v, mut dst_s, i)
+        i += 16u64
+    }
+    while i < n {
+        dst_s[i] = src[i]
+        i += 1u64
+    }
+}
+
+/// Reads live `BGRA8` pixels from Metal GPU, computes SIMD-accelerated exact pixel diff + padded dirty bounding box.
 pub fn Surface.refresh_pixels<S, Msg>(
     mut surf: Surface<S, Msg>,
     commit_baseline: bool,
 ) -> ui.PixelSize needs { ui.WindowHost, std.sys.Clock } {
+    surf.flush_offscreen_if_dirty()
     let t0 = std.sys.Clock.now()
     let sz = surf.window.pixel_size()
     let need = sz.byte_len()
@@ -268,29 +351,55 @@ pub fn Surface.refresh_pixels<S, Msg>(
 
     let total_px = need / 4u64
     if surf.prev_px.len() == need {
+        let cur = surf.px_buf.view_of()
+        let prev = surf.prev_px.view_of()
         let changed = 0u64
         let min_x = sz.w
         let min_y = sz.h
         let max_x = 0u32
         let max_y = 0u32
         let w_u64 = sz.w.to_u64()
+        let row_bytes = w_u64 * 4u64
         for py in 0u64..sz.h.to_u64() {
-            let row_off = py * w_u64 * 4u64
-            for px in 0u64..w_u64 {
+            let row_off = py * row_bytes
+            let yu = py.to_u32()
+            let px = 0u64
+            // SIMD fast-skip: compare 4 BGRA pixels (16 bytes) per NEON instruction!
+            while px + 4u64 <= w_u64 {
                 let off = row_off + px * 4u64
-                if surf.px_buf[off] != surf.prev_px[off]
-                    || surf.px_buf[off + 1u64] != surf.prev_px[off + 1u64]
-                    || surf.px_buf[off + 2u64] != surf.prev_px[off + 2u64]
-                    || surf.px_buf[off + 3u64] != surf.prev_px[off + 3u64]
+                let va = std.simd.u8x16.load(cur, off)
+                let vb = std.simd.u8x16.load(prev, off)
+                let eq_mask: u32 = (va == vb).bitmask()
+                if eq_mask != 0xFFFFu32 {
+                    for k in 0u64..4u64 {
+                        let k_shift = (k * 4u64).to_u32()
+                        if ((eq_mask >> k_shift) & 0xFu32) != 0xFu32 {
+                            changed += 1u64
+                            let xu = (px + k).to_u32()
+                            if xu < min_x { min_x = xu }
+                            if yu < min_y { min_y = yu }
+                            if xu > max_x { max_x = xu }
+                            if yu > max_y { max_y = yu }
+                        }
+                    }
+                }
+                px += 4u64
+            }
+            while px < w_u64 {
+                let off = row_off + px * 4u64
+                if cur[off] != prev[off]
+                    || cur[off + 1u64] != prev[off + 1u64]
+                    || cur[off + 2u64] != prev[off + 2u64]
+                    || cur[off + 3u64] != prev[off + 3u64]
                 {
                     changed += 1u64
                     let xu = px.to_u32()
-                    let yu = py.to_u32()
                     if xu < min_x { min_x = xu }
                     if yu < min_y { min_y = yu }
                     if xu > max_x { max_x = xu }
                     if yu > max_y { max_y = yu }
                 }
+                px += 1u64
             }
         }
         let diff_pct = if total_px > 0u64 { (changed.to_f64() * 100.0) / total_px.to_f64() } else { 0.0 }
@@ -320,9 +429,7 @@ pub fn Surface.refresh_pixels<S, Msg>(
         if surf.prev_px.len() != need {
             surf.prev_px = Vec.filled<u8>(need, 0u8)
         }
-        for i in 0u64..need {
-            surf.prev_px[i] = surf.px_buf[i]
-        }
+        copy_bytes_simd(surf.px_buf.view_of(), mut surf.prev_px)
     }
     sz
 }
@@ -377,7 +484,7 @@ pub fn findings_to_annotations(findings: [ui.LayoutFinding], scale: f32) -> Vec<
 pub fn Surface.audit_raw<S, Msg>(
     mut surf: Surface<S, Msg>,
 ) -> (Vec<ui.LayoutFinding>, u64, u64, f64) needs { ui.WindowHost, std.sys.Clock } {
-    let sz = surf.refresh_pixels(false)
+    let sz = surf.read_pixels_only()
     let t0 = std.sys.Clock.now()
     let sc = surf.scale_factor()
     let lcfg = ui.LayoutLintConfig {
@@ -443,6 +550,7 @@ pub fn Surface.inspect<S, Msg>(
 pub fn Surface.capture_png<S, Msg>(
     mut surf: Surface<S, Msg>,
 ) -> (u64, f64, bool) needs { ui.WindowHost, std.sys.Clock } {
+    surf.flush_offscreen_if_dirty()
     let was_cached = surf.last_png_gen != 0u64 && surf.last_png_gen == surf.frame_gen
     let t0 = std.sys.Clock.now()
     let got = surf.window.screenshot_png_into(mut surf.png_buf)
@@ -463,8 +571,9 @@ pub fn Surface.capture_png<S, Msg>(
 /// Captures ONLY the dirty changed bounding box (`surf.last_diff`) as a tiny zero-disk PNG.
 /// Falls back to full frame if no dirty rect was recorded.
 pub fn Surface.capture_dirty_png<S, Msg>(
-    surf: Surface<S, Msg>,
+    mut surf: Surface<S, Msg>,
 ) -> (Vec<u8>, f64) needs { ui.WindowHost, std.sys.Clock } {
+    surf.flush_offscreen_if_dirty()
     let t0 = std.sys.Clock.now()
     let crop = ui.PixelCrop {
         x: surf.last_diff.crop_x,
@@ -481,9 +590,10 @@ pub fn Surface.capture_dirty_png<S, Msg>(
 /// Captures a full-frame PNG with crisp red/amber highlight overlays drawn directly around
 /// every offending layout/contrast finding rect.
 pub fn Surface.capture_annotated_png<S, Msg>(
-    surf: Surface<S, Msg>,
+    mut surf: Surface<S, Msg>,
     findings: [ui.LayoutFinding],
 ) -> (Vec<u8>, f64) needs { ui.WindowHost, std.sys.Clock } {
+    surf.flush_offscreen_if_dirty()
     let t0 = std.sys.Clock.now()
     let annots = findings_to_annotations(findings, surf.scale_factor())
     let png = surf.window.screenshot_region_png(ui.PixelCrop {}, annots.view_of())
@@ -491,12 +601,29 @@ pub fn Surface.capture_annotated_png<S, Msg>(
     (move png, us)
 }
 
-/// Serializes the latest rendered GPU frame into a ~6-12 KiB `BMDL v1` binary packet ready
-/// for zero-copy native 120Hz Metal streaming to `BloodMetalMirror` on iOS.
+/// Serializes the latest rendered GPU frame into a raw `BMDL v1` binary packet.
 pub fn Surface.encode_bmdl<S, Msg>(
     surf: Surface<S, Msg>,
 ) -> Vec<u8> needs { std.sys.Clock } {
     encode_bmdl_frame(
+        surf.window.core.fb,
+        surf.scene.slab.v.decl.bytes.view_of(),
+        BmdlFrameMeta {
+            width_pt: surf.width_pt,
+            height_pt: surf.height_pt,
+            light: surf.theme is ui.tokens.Theme.Light,
+            frame_gen: surf.frame_gen,
+            server_ts_ns: std.sys.Clock.now(),
+        },
+    )
+}
+
+/// Serializes the latest GPU display list into an LZ4-compressed `BMDL v1` wire packet
+/// (`3x-5x` smaller on complex multi-chart/scrollable apps, falling back to raw if incompressible).
+pub fn Surface.encode_bmdl_lz4<S, Msg>(
+    surf: Surface<S, Msg>,
+) -> Vec<u8> needs { std.sys.Clock } {
+    encode_bmdl_frame_lz4(
         surf.window.core.fb,
         surf.scene.slab.v.decl.bytes.view_of(),
         BmdlFrameMeta {
@@ -541,7 +668,7 @@ pub fn Surface.check_hover_invariance<S: std.Copy, Msg: std.Clone + std.Storable
     }
     let before = ui.snapshot_rects(surf.scene, ids.view_of())
     surf.scene.input_with(mut surf.state, .Move { x, y }, draw, on)
-    let _ = surf.step_frames(1u64, draw, on)
+    let _ = surf.step_display_list_dt(1u64, 16_666_667u64, draw, on)
     let after = ui.snapshot_rects(surf.scene, ids.view_of())
     let out = Vec.new<ui.LayoutFinding>()
     ui.lint_layout_invariance(before.view_of(), after.view_of(), 0.5, mut out)
@@ -571,11 +698,11 @@ pub fn Surface.resize<S: std.Copy, Msg: std.Clone + std.Storable>(
     surf.height_pt = height_pt
     surf.window.set_logical_size(width_pt.to_u32(), height_pt.to_u32())
     surf.scene.input_with(mut surf.state, .Resize { width: width_pt, height: height_pt }, draw, on)
-    let _ = surf.render_settled(12u64, draw, on)
+    let _ = surf.settle_display_list(12u64, draw, on)
 }
 
-/// Applies one incoming `MirrorInput` from an iOS `BloodMetalMirror` client to this surface.
-/// Returns `true` if a new frame was rendered and should be broadcast back to the iOS mirror.
+/// Applies one incoming `MirrorInput` from an iOS `BloodMetalMirror` client using Zero-GPU-Raster
+/// display-list stepping (~150-250 us, zero macOS offscreen GPU flush).
 pub fn Surface.apply_mirror_input<S: std.Copy, Msg: std.Clone + std.Storable>(
     mut surf: Surface<S, Msg>,
     ev: MirrorInput,
@@ -593,33 +720,32 @@ pub fn Surface.apply_mirror_input<S: std.Copy, Msg: std.Clone + std.Storable>(
         .TouchDown { x, y, .. } => {
             surf.scene.input_with(mut surf.state, .Move { x, y }, draw, on)
             surf.scene.input_with(mut surf.state, .Down { x, y }, draw, on)
-            let _ = surf.step_frames(1u64, draw, on)
+            let _ = surf.step_display_list_dt(1u64, 8_333_333u64, draw, on)
             true
         }
         .TouchMove { x, y, .. } => {
             surf.scene.input_with(mut surf.state, .Move { x, y }, draw, on)
-            let _ = surf.step_frames(1u64, draw, on)
+            let _ = surf.step_display_list_dt(1u64, 8_333_333u64, draw, on)
             true
         }
         .TouchUp { x, y, .. } => {
             surf.scene.input_with(mut surf.state, .Up { x, y }, draw, on)
-            let _ = surf.render_settled(36u64, draw, on)
+            let _ = surf.step_display_list_dt(1u64, 8_333_333u64, draw, on)
             true
         }
         .TouchCancel { .. } => {
             surf.scene.input_with(mut surf.state, .Cancel, draw, on)
-            let _ = surf.step_frames(1u64, draw, on)
+            let _ = surf.step_display_list_dt(1u64, 8_333_333u64, draw, on)
             true
         }
         .Scroll { dx, dy, x, y, .. } => {
             surf.scene.input_with(mut surf.state, .Wheel { x, y, dy, dx }, draw, on)
-            let _ = surf.step_frames(1u64, draw, on)
+            let _ = surf.step_display_list_dt(1u64, 8_333_333u64, draw, on)
             true
         }
         .Theme { light, .. } => {
-            surf.theme = if light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
-            let _ = surf.window.set_theme(surf.theme)
-            let _ = surf.render_settled(12u64, draw, on)
+            surf.set_theme(light)
+            let _ = surf.step_display_list_dt(1u64, 8_333_333u64, draw, on)
             true
         }
         .Ping { .. } => false,

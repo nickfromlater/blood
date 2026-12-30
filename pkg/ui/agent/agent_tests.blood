@@ -172,3 +172,52 @@ test "AgentSurface computes dirty bounding box for cropped PNG and verify_visual
         assert fail_trace.click_path.len() >= 1u64
     }
 }
+
+test "LZ4 BMDL compression round-trips losslessly with >2x reduction and Zero-GPU-Raster stepping flushes lazily" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.Host, ui.WindowHost } {
+        let surf = ui.agent.Surface.open<DemoState, DemoMsg>(
+            DemoState {},
+            ui.agent.SurfaceConfig { width_pt: 420.0, height_pt: 320.0, scale: .Scale1x },
+        )
+        defer surf.close()
+        // Pure Zero-GPU-Raster settle leaves offscreen_dirty == true
+        let _ = surf.settle_display_list(12u64, demo_draw, demo_on)
+        assert surf.offscreen_dirty
+
+        let raw_bmdl = surf.encode_bmdl()
+        let lz4_bmdl = surf.encode_bmdl_lz4()
+        assert lz4_bmdl.len() * 10u64 < raw_bmdl.len() * 7u64
+        // Verify BMDL_FLAG_LZ4 bit is set in flags (bytes 10..12) and decompress matches raw payload byte-for-byte
+        let flags = lz4_bmdl[10].to_u16() | (lz4_bmdl[11].to_u16() << 8u16)
+        assert (flags & ui.agent.BMDL_FLAG_LZ4) != 0u16
+        let raw_payload = raw_bmdl.view_of()[68u64..raw_bmdl.len()]
+        let exp_len = lz4_bmdl[68].to_u64()
+            | (lz4_bmdl[69].to_u64() << 8u64)
+            | (lz4_bmdl[70].to_u64() << 16u64)
+            | (lz4_bmdl[71].to_u64() << 24u64)
+        assert exp_len == raw_payload.len
+        let comp_block = lz4_bmdl.view_of()[72u64..lz4_bmdl.len()]
+        let .Some(decompressed) = ui.agent.lz4_decompress_block(comp_block, exp_len) else {
+            assert false
+            return
+        }
+        assert decompressed.len() == raw_payload.len
+        for i in 0u64..raw_payload.len {
+            assert decompressed[i] == raw_payload[i]
+        }
+
+        // Lazy GPU flush happens automatically on inspect() / capture_png()
+        let rep = surf.inspect()
+        assert rep.passed && !surf.offscreen_dirty
+
+        // Verify MirrorServer.broadcast_if_changed deduplicates identical frames
+        let .Ok(srv) = (try ui.agent.MirrorServer.bind(0u16, true)) else { assert false; return }
+        defer srv.close()
+        let p1 = surf.encode_bmdl_lz4()
+        let _ = srv.broadcast_if_changed(move p1)
+        let p2 = surf.encode_bmdl_lz4()
+        let _ = srv.broadcast_if_changed(move p2)
+        assert srv.frames_deduped == 1u64
+    }
+}

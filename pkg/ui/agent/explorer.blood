@@ -210,7 +210,7 @@ pub fn verify_visual<S: std.Copy + std.Storable, Msg: std.Clone + std.Storable>(
                 if seen.len() >= config.max_states_per_device { break }
 
                 surf.state = item_state
-                let _ = surf.render_settled(12u64, draw, on)
+                let _ = surf.settle_display_list(12u64, draw, on)
                 let cx = w.center_x.to_f32()
                 let cy = w.center_y.to_f32()
                 surf.scene.input_with(mut surf.state, .Move { x: cx, y: cy }, draw, on)

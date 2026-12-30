@@ -457,6 +457,10 @@ struct UiMetal {
     bool                       overlay_dirty;
     bool                       overlay_allocated;
     id<MTLTexture>             offscreen_tex;
+    id<MTLBuffer>              offscreen_linear_buf;
+    uint32_t                   offscreen_linear_w;
+    uint32_t                   offscreen_linear_h;
+    uint64_t                   offscreen_linear_gen;
 #ifdef UI_METAL_TEST
     uint32_t                   test_offscreen_w;
     uint32_t                   test_offscreen_h;
@@ -714,6 +718,7 @@ static inline void invalidate_offscreen_content(UiMetal *m) {
     atomic_store(&m->offscreen_fresh, false);
     m->png_cache_gen = 0uLL;
     m->png_region_gen = 0uLL;
+    m->offscreen_linear_gen = 0uLL;
 }
 
 static inline uint64_t now_ns(const UiMetal *m) {
@@ -5574,10 +5579,61 @@ static void create_offscreen_texture(UiMetal *m) {
 static void release_windowed_offscreen(UiMetal *m, bool gpu_idle) {
     if (!m || m->headless) return;
     atomic_store(&m->offscreen_fresh, false);
+    m->offscreen_linear_gen = 0uLL;
+    if (m->offscreen_linear_buf) {
+        if (gpu_idle) [m->offscreen_linear_buf setPurgeableState:MTLPurgeableStateEmpty];
+        m->offscreen_linear_buf = nil;
+    }
     if (m->offscreen_tex) {
         if (gpu_idle) [m->offscreen_tex setPurgeableState:MTLPurgeableStateEmpty];
         m->offscreen_tex = nil;
     }
+}
+
+// On unified-memory Apple Silicon, blitting offscreen_tex to a linear MTLStorageModeShared
+// buffer inside the same command buffer detiles pixels on the GPU at 100+ GB/s (~0.06 ms),
+// avoiding CPU-side tiled texture detiling (~2.0 ms) during read_pixels and PNG capture.
+static bool encode_offscreen_linear_blit(UiMetal *m, id<MTLCommandBuffer> cb, uint32_t *out_w, uint32_t *out_h) {
+    if (!m || !cb || !m->device || !m->offscreen_tex) return false;
+#if !TARGET_OS_IPHONE
+    if (@available(macOS 10.15, *)) {
+        if (!m->device.hasUnifiedMemory) return false;
+    } else {
+        return false;
+    }
+#endif
+    NSUInteger w = m->offscreen_tex.width;
+    NSUInteger h = m->offscreen_tex.height;
+    if (w == 0 || h == 0 || (size_t)w > SIZE_MAX / 4u) return false;
+    size_t bpr = (size_t)w * 4u;
+    if ((size_t)h > SIZE_MAX / bpr) return false;
+    size_t total = bpr * (size_t)h;
+    if (!m->offscreen_linear_buf || m->offscreen_linear_buf.length < total) {
+        m->offscreen_linear_buf = [m->device newBufferWithLength:total options:MTLResourceStorageModeShared];
+        if (!m->offscreen_linear_buf) return false;
+    }
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) return false;
+    [blit copyFromTexture:m->offscreen_tex
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(w, h, 1)
+                 toBuffer:m->offscreen_linear_buf
+        destinationOffset:0
+   destinationBytesPerRow:bpr
+ destinationBytesPerImage:total];
+    [blit endEncoding];
+    *out_w = (uint32_t)w;
+    *out_h = (uint32_t)h;
+    return true;
+}
+
+static inline const uint8_t *offscreen_linear_bytes_for(const UiMetal *m, uint32_t w, uint32_t h) {
+    if (!m || !m->offscreen_linear_buf || m->offscreen_gen == 0uLL) return NULL;
+    if (m->offscreen_linear_gen != m->offscreen_gen) return NULL;
+    if (m->offscreen_linear_w != w || m->offscreen_linear_h != h) return NULL;
+    return (const uint8_t *)m->offscreen_linear_buf.contents;
 }
 
 static bool ensure_offscreen_texture(UiMetal *m) {
@@ -7635,9 +7691,12 @@ uint64_t ui_metal_render_frame(
             dispatch_semaphore_signal(sem);
         }];
 
+        uint32_t lin_w = 0u, lin_h = 0u;
+        bool lin_blitted = false;
         if (!use_offscreen) {
             m->png_cache_gen = 0uLL;
             m->png_region_gen = 0uLL;
+            m->offscreen_linear_gen = 0uLL;
             release_windowed_offscreen(m, false);
             if (sync_transaction) {
                 [cb commit];
@@ -7652,6 +7711,7 @@ uint64_t ui_metal_render_frame(
                 [cb commit];
             }
         } else {
+            lin_blitted = encode_offscreen_linear_blit(m, cb, &lin_w, &lin_h);
             [cb commit];
         }
         if (ov_drawable) m->overlay_dirty = has_overlay;
@@ -7673,8 +7733,16 @@ uint64_t ui_metal_render_frame(
             atomic_store(&m->offscreen_fresh, completed);
             if (completed) {
                 m->offscreen_gen++;
+                if (lin_blitted) {
+                    m->offscreen_linear_w = lin_w;
+                    m->offscreen_linear_h = lin_h;
+                    m->offscreen_linear_gen = m->offscreen_gen;
+                } else {
+                    m->offscreen_linear_gen = 0uLL;
+                }
             } else {
                 m->png_cache_gen = 0uLL;
+                m->offscreen_linear_gen = 0uLL;
             }
             if (tracing) {
                 uint64_t te = now_ns(m);
@@ -7780,6 +7848,51 @@ static void swizzle_bgra_to_rgba_in_place(uint8_t *px, size_t total) {
     swizzle_bgra_to_rgba_scalar(px, i, total);
 }
 
+static inline void swizzle_bgra_to_rgba_copy_scalar(const uint8_t *src, uint8_t *dst, size_t start, size_t end) {
+    for (size_t i = start; i < end; i += 4u) {
+        uint8_t bl = src[i + 0u];
+        uint8_t gr = src[i + 1u];
+        uint8_t r  = src[i + 2u];
+        uint8_t al = src[i + 3u];
+        if (al == 0u) {
+            dst[i + 0u] = 0u; dst[i + 1u] = 0u; dst[i + 2u] = 0u; dst[i + 3u] = 0u;
+        } else if (al == 255u) {
+            dst[i + 0u] = r; dst[i + 1u] = gr; dst[i + 2u] = bl; dst[i + 3u] = 255u;
+        } else {
+            float af = (float)al / 255.0f;
+            dst[i + 0u] = lin_to_srgb_u8(srgb_to_lin(r)  / af);
+            dst[i + 1u] = lin_to_srgb_u8(srgb_to_lin(gr) / af);
+            dst[i + 2u] = lin_to_srgb_u8(srgb_to_lin(bl) / af);
+            dst[i + 3u] = al;
+        }
+    }
+}
+
+static void swizzle_bgra_to_rgba_copy(const uint8_t *src, uint8_t *dst, size_t total) {
+    size_t i = 0u;
+#if defined(__aarch64__)
+    size_t vec_end = total & ~(size_t)63u;
+    for (; i < vec_end; i += 64u) {
+        uint8x16x4_t v = vld4q_u8(src + i);
+        if (vminvq_u8(v.val[3]) == 255u) {
+            uint8x16x4_t out;
+            out.val[0] = v.val[2];
+            out.val[1] = v.val[1];
+            out.val[2] = v.val[0];
+            out.val[3] = v.val[3];
+            vst4q_u8(dst + i, out);
+        } else if (vmaxvq_u8(v.val[3]) == 0u) {
+            uint8x16_t z = vdupq_n_u8(0u);
+            uint8x16x4_t out = { { z, z, z, z } };
+            vst4q_u8(dst + i, out);
+        } else {
+            swizzle_bgra_to_rgba_copy_scalar(src, dst, i, i + 64u);
+        }
+    }
+#endif
+    swizzle_bgra_to_rgba_copy_scalar(src, dst, i, total);
+}
+
 static CFDataRef ui_metal_encode_png_cached(UiMetal *m) {
     if (!m) return NULL;
     if (m->offscreen_gen != 0uLL && m->png_cache != NULL && m->png_cache_gen == m->offscreen_gen) {
@@ -7800,8 +7913,13 @@ static CFDataRef ui_metal_encode_png_cached(UiMetal *m) {
             m->png_readback_cap = total;
         }
         uint8_t *px = m->png_readback_buf;
-        [m->offscreen_tex getBytes:px bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
-        swizzle_bgra_to_rgba_in_place(px, total);
+        const uint8_t *lin = offscreen_linear_bytes_for(m, (uint32_t)w, (uint32_t)h);
+        if (lin) {
+            swizzle_bgra_to_rgba_copy(lin, px, total);
+        } else {
+            [m->offscreen_tex getBytes:px bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+            swizzle_bgra_to_rgba_in_place(px, total);
+        }
 
         if (!m->png_srgb_space) {
             m->png_srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -7915,6 +8033,8 @@ static bool ensure_offscreen_rendered(UiMetal *m) {
                     if (done_sem) dispatch_semaphore_signal(done_sem);
                     dispatch_semaphore_signal(sem);
                 }];
+                uint32_t lin_w = 0u, lin_h = 0u;
+                bool lin_blitted = encode_offscreen_linear_blit(m, cb, &lin_w, &lin_h);
                 [cb commit];
                 bool completed = false;
                 if (done_sem) {
@@ -7931,8 +8051,16 @@ static bool ensure_offscreen_rendered(UiMetal *m) {
                 atomic_store(&m->offscreen_fresh, completed);
                 if (completed) {
                     m->offscreen_gen++;
+                    if (lin_blitted) {
+                        m->offscreen_linear_w = lin_w;
+                        m->offscreen_linear_h = lin_h;
+                        m->offscreen_linear_gen = m->offscreen_gen;
+                    } else {
+                        m->offscreen_linear_gen = 0uLL;
+                    }
                 } else {
                     m->png_cache_gen = 0uLL;
+                    m->offscreen_linear_gen = 0uLL;
                 }
             }
             m->replay_pending = false;
@@ -8117,8 +8245,17 @@ uint64_t ui_metal_screenshot_region_png(
                 m->png_readback_cap = total;
             }
             uint8_t *px = m->png_readback_buf;
-            [m->offscreen_tex getBytes:px bytesPerRow:bpr fromRegion:MTLRegionMake2D(rx, ry, rw, rh) mipmapLevel:0];
-            swizzle_bgra_to_rgba_in_place(px, total);
+            const uint8_t *lin = offscreen_linear_bytes_for(m, tex_w, tex_h);
+            if (lin) {
+                size_t src_bpr = (size_t)tex_w * 4u;
+                const uint8_t *src_base = lin + (size_t)ry * src_bpr + (size_t)rx * 4u;
+                for (uint32_t row = 0u; row < rh; row++) {
+                    swizzle_bgra_to_rgba_copy(src_base + (size_t)row * src_bpr, px + (size_t)row * bpr, bpr);
+                }
+            } else {
+                [m->offscreen_tex getBytes:px bytesPerRow:bpr fromRegion:MTLRegionMake2D(rx, ry, rw, rh) mipmapLevel:0];
+                swizzle_bgra_to_rgba_in_place(px, total);
+            }
             if (annot_count > 0u) {
                 draw_annot_boxes_rgba(px, rw, rh, rx, ry, annots, annot_count);
             }
@@ -8207,7 +8344,12 @@ uint64_t ui_metal_read_pixels(UiMetal *m, uint8_t *dst, uint64_t dst_cap) {
         release_windowed_offscreen(m, true);
         return 0uLL;
     }
-    [m->offscreen_tex getBytes:dst bytesPerRow:(NSUInteger)bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+    const uint8_t *lin = offscreen_linear_bytes_for(m, (uint32_t)w, (uint32_t)h);
+    if (lin) {
+        memcpy(dst, lin, (size_t)total);
+    } else {
+        [m->offscreen_tex getBytes:dst bytesPerRow:(NSUInteger)bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+    }
     release_windowed_offscreen(m, true);
     return total;
 }
@@ -8315,6 +8457,8 @@ void ui_metal_destroy(UiMetal *m) {
     m->overlay_dirty = false;
     m->overlay_allocated = false;
     m->layer = nil;
+    m->offscreen_linear_buf = nil;
+    m->offscreen_linear_gen = 0uLL;
     m->offscreen_tex = nil;
     free(m->png_readback_buf);
     m->png_readback_buf = NULL;
