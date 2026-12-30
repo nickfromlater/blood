@@ -220,3 +220,95 @@ test "Metal offscreen flush binds a texture, refuses the pre-resize plan and com
         assert (try sh.core.gpu.submit()) is .Err(.StaleTexture)
     }
 }
+
+priv fn read_be32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+}
+
+priv fn assert_valid_png(png: [u8], exp_w: u32, exp_h: u32) {
+    assert png.len >= 33u64
+    assert png[0] == 0x89u8 && png[1] == 0x50u8 && png[2] == 0x4Eu8 && png[3] == 0x47u8
+    assert png[4] == 0x0Du8 && png[5] == 0x0Au8 && png[6] == 0x1Au8 && png[7] == 0x0Au8
+    assert png[12] == 0x49u8 && png[13] == 0x48u8 && png[14] == 0x44u8 && png[15] == 0x52u8
+    assert read_be32(png, 16u64) == exp_w && read_be32(png, 20u64) == exp_h
+}
+
+@derive(Copy)
+priv struct PngTestState {
+    bg: ui.Color,
+    card_alpha: f32,
+}
+
+priv fn png_test_draw(st: PngTestState, mut v: ui.View<u64>) {
+    let root_st = v.style(ui.Style { bg: .Some(st.bg), pad: ui.Insets.all(12.0) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui.Color { r: 0.16, g: 0.47, b: 0.86, a: st.card_alpha }),
+        radius: 10.0,
+        shadow_blur: 10.0,
+        shadow_dy: 4.0,
+        shadow_alpha: 0.35,
+        pad: ui.Insets.all(10.0),
+    })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+        v.col("card", ui.Box { w: .Fill, h: .Fixed(48.0), style: card_st }, |mut v| {
+            v.text("label", "Headless Metal PNG", ui.StyleId.none())
+        })
+    })
+}
+
+test "Metal headless screenshot_png encodes in-memory PNG, hits cache on unchanged frame, and invalidates on redraw" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost } {
+        let w = ui.Scene.open<u64>(16, 160.0, 96.0)
+        let sh = ui.Window.open(160.0, 96.0, "png-in-mem", .Dark, .Headless { scale: .Scale1x })
+        defer sh.close()
+        assert sh.is_open()
+
+        let st1 = PngTestState { bg: ui.Color { r: 0.07, g: 0.09, b: 0.12, a: 1.0 }, card_alpha: 0.7 }
+        let k1 = w.step_with(st1, mut sh, ui.OutlineText {}, png_test_draw)
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), k1, false)
+        assert sh.core.gpu.error is .None
+
+        let px_sz = sh.pixel_size()
+        assert px_sz.w == 160u32 && px_sz.h == 96u32
+
+        let png1 = sh.screenshot_png()
+        assert_valid_png(png1.view_of(), px_sz.w, px_sz.h)
+
+        // Second call on the same offscreen_gen hits png_cache and returns identical bytes.
+        let png1_cached = sh.screenshot_png()
+        assert png1_cached.len() == png1.len()
+        for i in 0u64..png1.len() {
+            assert png1_cached[i] == png1[i]
+        }
+
+        // Zero-alloc screenshot_png_into: undersized probe leaves buffer untouched, sized copy matches.
+        let small = Vec.filled<u8>(8u64, 0xAAu8)
+        let needed = sh.screenshot_png_into(mut small)
+        assert needed == png1.len()
+        assert small[0] == 0xAAu8 && small[7] == 0xAAu8
+        let exact = Vec.filled<u8>(needed, 0u8)
+        assert sh.screenshot_png_into(mut exact) == needed
+        for i in 0u64..needed {
+            assert exact[i] == png1[i]
+        }
+
+        // Redrawing with a different state invalidates png_cache and produces a new valid PNG.
+        w.pending = .Rebuild { cause: .Msg }
+        let st2 = PngTestState { bg: ui.Color { r: 0.86, g: 0.90, b: 0.94, a: 1.0 }, card_alpha: 1.0 }
+        let k2 = w.step_with(st2, mut sh, ui.OutlineText {}, png_test_draw)
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), k2, false)
+        let png2 = sh.screenshot_png()
+        assert_valid_png(png2.view_of(), px_sz.w, px_sz.h)
+        let diff = png2.len() != png1.len()
+        if !diff {
+            for i in 0u64..png1.len() {
+                if png2[i] != png1[i] { diff = true; break }
+            }
+        }
+        assert diff
+    }
+}

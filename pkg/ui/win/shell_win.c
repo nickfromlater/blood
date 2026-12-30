@@ -5652,6 +5652,12 @@ uint64_t blood_ui_screenshot(uint64_t host, const uint8_t *path, uint64_t path_l
     return ui_gpu_save_png(s->gpu, cpath) ? 1uLL : 0uLL;
 }
 
+// 17b. blood_ui_screenshot_png
+uint64_t blood_ui_screenshot_png(uint64_t host, uint8_t *dst, uint64_t dst_cap) {
+    (void)host; (void)dst; (void)dst_cap;
+    return 0uLL;
+}
+
 // 18. blood_ui_read_pixels
 uint64_t blood_ui_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap) {
     BORROW_SHELL(s, host);

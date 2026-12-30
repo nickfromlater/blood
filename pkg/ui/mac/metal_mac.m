@@ -33,6 +33,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dispatch/dispatch.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include "ui_abi.h"
 #include "../ui_clips.h"
 
@@ -539,6 +542,12 @@ struct UiMetal {
     float                      scale;
     bool                       headless;
     atomic_bool                offscreen_fresh;
+    uint64_t                   offscreen_gen;
+    uint8_t                   *png_readback_buf;
+    size_t                     png_readback_cap;
+    CFMutableDataRef           png_cache;
+    uint64_t                   png_cache_gen;
+    CGColorSpaceRef            png_srgb_space;
     bool                       capturing_offscreen;
     UiLastFrame                last_frame;
 
@@ -697,6 +706,11 @@ struct UiMetal {
     mach_timebase_info_data_t  tb;
     UiMetalTrace               trace;
 };
+
+static inline void invalidate_offscreen_content(UiMetal *m) {
+    atomic_store(&m->offscreen_fresh, false);
+    m->png_cache_gen = 0uLL;
+}
 
 static inline uint64_t now_ns(const UiMetal *m) {
 #ifdef UI_METAL_TEST
@@ -2485,7 +2499,7 @@ void ui_metal_test_set_offscreen_size(UiMetal *m, uint32_t pw, uint32_t ph) {
     if (!m) return;
     m->test_offscreen_w = pw > 16384u ? 16384u : pw;
     m->test_offscreen_h = ph > 16384u ? 16384u : ph;
-    atomic_store(&m->offscreen_fresh, false);
+    invalidate_offscreen_content(m);
     m->offscreen_tex = nil;
 }
 
@@ -2925,7 +2939,7 @@ static bool install_grown_atlas(UiMetal *m, id<MTLTexture> __strong *tex,
     // Invalidate deferred replay now so a later drop of this frame cannot replay
     // old_size-normalized UVs against the swapped new_size texture.
     m->last_frame.valid = false;
-    atomic_store(&m->offscreen_fresh, false);
+    invalidate_offscreen_content(m);
     *tex = next;
     *size_io = new_size;
     return true;
@@ -5567,7 +5581,7 @@ static bool ensure_offscreen_texture(UiMetal *m) {
     offscreen_target_dims(m, &pw, &ph);
     if (m->offscreen_tex && m->offscreen_tex.width == pw && m->offscreen_tex.height == ph) return true;
     create_offscreen_texture(m);
-    atomic_store(&m->offscreen_fresh, false);
+    invalidate_offscreen_content(m);
     return m->offscreen_tex != nil;
 }
 
@@ -5764,7 +5778,7 @@ static void apply_compiled_ui_pipelines_locked(
 ) {
     if (ok && cand) {
         m->pipelines = *cand;
-        atomic_store(&m->offscreen_fresh, false);
+        invalidate_offscreen_content(m);
         m->shader_reload_state = 2u;
         m->shader_reload_ms = elapsed_ms;
         snprintf(m->shader_reload_msg, sizeof(m->shader_reload_msg), "Shaders reloaded (%u ms)", elapsed_ms);
@@ -5832,7 +5846,7 @@ bool ui_metal_register_material(
             if (m->materials.state[i]) { any = true; break; }
         }
         m->materials.any = any;
-        atomic_store(&m->offscreen_fresh, false);
+        invalidate_offscreen_content(m);
         pthread_mutex_unlock(&m->pso_mu);
         return true;
     }
@@ -5905,7 +5919,7 @@ bool ui_metal_register_material(
         pthread_mutex_lock(&m->pso_mu);
         m->materials.state[slot - 1u] = pso;
         m->materials.any = true;
-        atomic_store(&m->offscreen_fresh, false);
+        invalidate_offscreen_content(m);
         pthread_mutex_unlock(&m->pso_mu);
         return true;
     }
@@ -6195,7 +6209,7 @@ void ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float sc
     }
     m->width_pt = width_pt;
     m->height_pt = height_pt;
-    atomic_store(&m->offscreen_fresh, false);
+    invalidate_offscreen_content(m);
     m->last_frame.valid = false;
     m->offscreen_tex = nil;
     m->blur_tex_a = nil;
@@ -6744,7 +6758,7 @@ static void recover_icon_grow_drain_timeout(UiMetal *m, uint32_t async_fail, boo
 static uint64_t drop_frame(UiMetal *m) {
     if (m->icon_atlas_prev || m->atlas_prev || m->color_atlas_prev) {
         m->last_frame.valid = false;
-        atomic_store(&m->offscreen_fresh, false);
+        invalidate_offscreen_content(m);
     }
     m->icon_stage_dst = NULL;
     m->glyph_stage_dst = NULL;
@@ -6764,7 +6778,7 @@ static uint32_t consume_async_failures(UiMetal *m) {
     if ((failed & UI_ASYNC_FAIL_ICON_GROW) != 0u) {
         atomic_store_explicit(&m->icon_atlas_full, true, memory_order_release);
         m->last_frame.valid = false;
-        atomic_store(&m->offscreen_fresh, false);
+        invalidate_offscreen_content(m);
     }
     if ((failed & UI_ASYNC_FAIL_OVERLAY_CLEAR) != 0u && m->overlay_layer) {
         m->overlay_dirty = true;
@@ -6772,7 +6786,7 @@ static uint32_t consume_async_failures(UiMetal *m) {
     if ((failed & UI_ASYNC_FAIL_ATLAS_CLEAR) != 0u) {
         atomic_fetch_or_explicit(&m->atlas_reset_bits, ATLAS_RESET_OTHER, memory_order_release);
         m->last_frame.valid = false;
-        atomic_store(&m->offscreen_fresh, false);
+        invalidate_offscreen_content(m);
     }
     return failed;
 }
@@ -6831,7 +6845,7 @@ static void reset_glyph_atlas_idle(UiMetal *m, uint32_t atlas_reasons, bool use_
     m->large_glyph_bytes = 0;
     m->glyph_limit_reported = false;
     m->last_frame.valid = false;
-    atomic_store(&m->offscreen_fresh, false);
+    invalidate_offscreen_content(m);
 }
 
 // Caller must have drained all RING_COUNT in-flight permits before wiping icon_atlas_tex.
@@ -6856,7 +6870,7 @@ static void reset_icon_atlas_idle(UiMetal *m) {
         pthread_mutex_unlock(&m->icon_mu);
     }
     m->last_frame.valid = false;
-    atomic_store(&m->offscreen_fresh, false);
+    invalidate_offscreen_content(m);
 }
 
 #ifdef UI_METAL_TEST
@@ -7618,6 +7632,7 @@ uint64_t ui_metal_render_frame(
         }];
 
         if (!use_offscreen) {
+            m->png_cache_gen = 0uLL;
             release_windowed_offscreen(m, false);
             if (sync_transaction) {
                 [cb commit];
@@ -7651,6 +7666,11 @@ uint64_t ui_metal_render_frame(
                 completed = cb.status == MTLCommandBufferStatusCompleted;
             }
             atomic_store(&m->offscreen_fresh, completed);
+            if (completed) {
+                m->offscreen_gen++;
+            } else {
+                m->png_cache_gen = 0uLL;
+            }
             if (tracing) {
                 uint64_t te = now_ns(m);
                 tf.ph[TRACE_PH_OFFSCREEN] = trace_ns_to_us(trace_ns_diff(te, t_sub1));
@@ -7695,52 +7715,93 @@ uint64_t ui_metal_dropped_quads(UiMetal *m) { return m ? m->dropped_quads : 0; }
 uint64_t ui_metal_atlas_overflows(UiMetal *m) { return m ? m->atlas_overflows : 0; }
 uint64_t ui_metal_dropped_glyphs(UiMetal *m) { return m ? m->dropped_glyphs : 0; }
 
-// Flat fills and text compress faster and smaller without PNG row prediction.
-// Let ImageIO choose its usual filters for images and shaded surfaces.
+// Flat UI fills, shadowed cards, and text compress faster and smaller without PNG row prediction.
+// Let ImageIO choose its usual filters for raster images, icons, frosted backdrops, and color glyphs.
 static bool flat_ui_frame(const UiMetal *m) {
     const UiLastFrame *f = &m->last_frame;
     if (!f->valid || f->base_i_count || f->ov_i_count || f->base_ic_count || f->ov_ic_count || f->has_color_glyphs || f->frost_n) return false;
     const QuadInst *quads = m->slots[f->ri].quads.items;
     for (uint32_t i = 0; i < f->base_q_end + f->ov_q_count; i++) {
-        if (quads[i].kind != 0 || quads[i].shadow[3] > 0) return false;
+        if (quads[i].kind != 0) return false;
     }
     return true;
 }
 
-bool ui_metal_save_png(UiMetal *m, const char *path) {
-    if (!m || !m->offscreen_tex || !path) return false;
+static inline void swizzle_bgra_to_rgba_scalar(uint8_t *px, size_t start, size_t end) {
+    for (size_t i = start; i < end; i += 4u) {
+        uint8_t bl = px[i + 0u];
+        uint8_t gr = px[i + 1u];
+        uint8_t r  = px[i + 2u];
+        uint8_t al = px[i + 3u];
+        if (al == 0u) {
+            px[i + 0u] = 0u; px[i + 1u] = 0u; px[i + 2u] = 0u; px[i + 3u] = 0u;
+        } else if (al == 255u) {
+            px[i + 0u] = r; px[i + 1u] = gr; px[i + 2u] = bl; px[i + 3u] = 255u;
+        } else {
+            float af = (float)al / 255.0f;
+            px[i + 0u] = lin_to_srgb_u8(srgb_to_lin(r)  / af);
+            px[i + 1u] = lin_to_srgb_u8(srgb_to_lin(gr) / af);
+            px[i + 2u] = lin_to_srgb_u8(srgb_to_lin(bl) / af);
+            px[i + 3u] = al;
+        }
+    }
+}
+
+// Metal writes linear-premultiplied texels into BGRA8Unorm_sRGB (srgb(C_lin * a), a).
+// Un-premultiply in linear space and encode to straight-alpha RGBA8 gamma-sRGB for PNG.
+// On Apple Silicon (ARM64), opaque and fully-transparent 16-pixel runs vectorize via NEON.
+static void swizzle_bgra_to_rgba_in_place(uint8_t *px, size_t total) {
+    size_t i = 0u;
+#if defined(__aarch64__)
+    size_t vec_end = total & ~(size_t)63u;
+    for (; i < vec_end; i += 64u) {
+        uint8x16x4_t v = vld4q_u8(px + i);
+        if (vminvq_u8(v.val[3]) == 255u) {
+            uint8x16x4_t out;
+            out.val[0] = v.val[2];
+            out.val[1] = v.val[1];
+            out.val[2] = v.val[0];
+            out.val[3] = v.val[3];
+            vst4q_u8(px + i, out);
+        } else if (vmaxvq_u8(v.val[3]) == 0u) {
+            uint8x16_t z = vdupq_n_u8(0u);
+            uint8x16x4_t out = { { z, z, z, z } };
+            vst4q_u8(px + i, out);
+        } else {
+            swizzle_bgra_to_rgba_scalar(px, i, i + 64u);
+        }
+    }
+#endif
+    swizzle_bgra_to_rgba_scalar(px, i, total);
+}
+
+static CFDataRef ui_metal_encode_png_cached(UiMetal *m) {
+    if (!m) return NULL;
+    if (m->offscreen_gen != 0uLL && m->png_cache != NULL && m->png_cache_gen == m->offscreen_gen) {
+        return m->png_cache;
+    }
+    if (!m->offscreen_tex) return NULL;
     @autoreleasepool {
         NSUInteger w = m->offscreen_tex.width;
         NSUInteger h = m->offscreen_tex.height;
-        if (w == 0 || h == 0 || (size_t)w > SIZE_MAX / 4u) return false;
+        if (w == 0 || h == 0 || (size_t)w > SIZE_MAX / 4u) return NULL;
         size_t bpr = (size_t)w * 4u;
-        if ((size_t)h > SIZE_MAX / bpr) return false;
+        if ((size_t)h > SIZE_MAX / bpr) return NULL;
         size_t total = bpr * (size_t)h;
-        uint8_t *px = malloc(total);
-        if (!px) return false;
-        [m->offscreen_tex getBytes:px bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
-
-        // Metal writes linear-premultiplied texels into BGRA8Unorm_sRGB (srgb(C_lin * a), a).
-        // Un-premultiply in linear space and encode to straight-alpha RGBA8 gamma-sRGB for PNG.
-        for (size_t i = 0; i < total; i += 4u) {
-            uint8_t bl = px[i + 0u];
-            uint8_t gr = px[i + 1u];
-            uint8_t r  = px[i + 2u];
-            uint8_t al = px[i + 3u];
-            if (al == 0u) {
-                px[i + 0u] = 0u; px[i + 1u] = 0u; px[i + 2u] = 0u; px[i + 3u] = 0u;
-            } else if (al == 255u) {
-                px[i + 0u] = r; px[i + 1u] = gr; px[i + 2u] = bl; px[i + 3u] = 255u;
-            } else {
-                float af = (float)al / 255.0f;
-                px[i + 0u] = lin_to_srgb_u8(srgb_to_lin(r)  / af);
-                px[i + 1u] = lin_to_srgb_u8(srgb_to_lin(gr) / af);
-                px[i + 2u] = lin_to_srgb_u8(srgb_to_lin(bl) / af);
-                px[i + 3u] = al;
-            }
+        if (m->png_readback_cap < total) {
+            uint8_t *nb = (uint8_t *)realloc(m->png_readback_buf, total);
+            if (!nb) return NULL;
+            m->png_readback_buf = nb;
+            m->png_readback_cap = total;
         }
+        uint8_t *px = m->png_readback_buf;
+        [m->offscreen_tex getBytes:px bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+        swizzle_bgra_to_rgba_in_place(px, total);
 
-        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!m->png_srgb_space) {
+            m->png_srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        }
+        CGColorSpaceRef cs = m->png_srgb_space;
         CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, px, total, NULL);
         CGImageRef img = (cs && prov) ? CGImageCreate(
             w, h, 8, 32, bpr, cs,
@@ -7751,8 +7812,8 @@ bool ui_metal_save_png(UiMetal *m, const char *path) {
         if (@available(macOS 11.0, *)) {
             png_uti = (__bridge CFStringRef)UTTypePNG.identifier;
         }
-        CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
-        CGImageDestinationRef dst = url ? CGImageDestinationCreateWithURL(url, png_uti, 1, NULL) : NULL;
+        CFMutableDataRef data = CFDataCreateMutable(NULL, 0);
+        CGImageDestinationRef dst = data ? CGImageDestinationCreateWithData(data, png_uti, 1, NULL) : NULL;
         bool ok = false;
         if (dst && img) {
             NSDictionary *props = flat_ui_frame(m) ? @{
@@ -7764,14 +7825,42 @@ bool ui_metal_save_png(UiMetal *m, const char *path) {
             ok = CGImageDestinationFinalize(dst);
         }
         if (dst) CFRelease(dst);
-        if (url) CFRelease(url);
         if (img) CGImageRelease(img);
         if (prov) CGDataProviderRelease(prov);
-        if (cs) CGColorSpaceRelease(cs);
-        free(px);
-        release_windowed_offscreen(m, atomic_load(&m->offscreen_fresh));
-        return ok;
+        if (!ok || !data || CFDataGetLength(data) <= 0) {
+            if (data) CFRelease(data);
+            return NULL;
+        }
+        if (m->png_cache) CFRelease(m->png_cache);
+        m->png_cache = data;
+        m->png_cache_gen = m->offscreen_gen;
+        return m->png_cache;
     }
+}
+
+bool ui_metal_save_png(UiMetal *m, const char *path) {
+    if (!m || !path || !path[0]) return false;
+    CFDataRef png = ui_metal_encode_png_cached(m);
+    bool ok = false;
+    if (png) {
+        const UInt8 *bytes = CFDataGetBytePtr(png);
+        CFIndex len = CFDataGetLength(png);
+        if (bytes && len > 0) {
+            FILE *fp = fopen(path, "wb");
+            if (fp) {
+                size_t wrote = fwrite(bytes, 1u, (size_t)len, fp);
+                int closed = fclose(fp);
+                ok = (wrote == (size_t)len) && (closed == 0);
+            }
+        }
+    }
+    release_windowed_offscreen(m, atomic_load(&m->offscreen_fresh));
+    if (!m->headless && m->png_cache) {
+        CFRelease(m->png_cache);
+        m->png_cache = NULL;
+        m->png_cache_gen = 0uLL;
+    }
+    return ok;
 }
 
 static bool ensure_offscreen_rendered(UiMetal *m) {
@@ -7835,6 +7924,11 @@ static bool ensure_offscreen_rendered(UiMetal *m) {
                 }
                 if (!completed) clear_image_ring(m);
                 atomic_store(&m->offscreen_fresh, completed);
+                if (completed) {
+                    m->offscreen_gen++;
+                } else {
+                    m->png_cache_gen = 0uLL;
+                }
             }
             m->replay_pending = false;
         }
@@ -7856,6 +7950,36 @@ bool ui_metal_screenshot(UiMetal *m, const char *path) {
     bool ok = ui_metal_save_png(m, path);
     release_windowed_offscreen(m, true);
     return ok;
+}
+
+uint64_t ui_metal_screenshot_png(UiMetal *m, uint8_t *dst, uint64_t dst_cap) {
+    if (!m) return 0uLL;
+    CFDataRef png = NULL;
+    if (m->offscreen_gen != 0uLL && m->png_cache != NULL && m->png_cache_gen == m->offscreen_gen) {
+        png = m->png_cache;
+    } else {
+        if (!ensure_offscreen_rendered(m)) {
+            release_windowed_offscreen(m, false);
+            return 0uLL;
+        }
+        png = ui_metal_encode_png_cached(m);
+        release_windowed_offscreen(m, true);
+    }
+    if (!png) return 0uLL;
+    CFIndex clen = CFDataGetLength(png);
+    if (clen <= 0) return 0uLL;
+    uint64_t len = (uint64_t)clen;
+    if (dst && dst_cap >= len) {
+        const UInt8 *bytes = CFDataGetBytePtr(png);
+        if (!bytes) return 0uLL;
+        memcpy(dst, bytes, (size_t)len);
+        if (!m->headless && m->png_cache) {
+            CFRelease(m->png_cache);
+            m->png_cache = NULL;
+            m->png_cache_gen = 0uLL;
+        }
+    }
+    return len;
 }
 
 uint64_t ui_metal_read_pixels(UiMetal *m, uint8_t *dst, uint64_t dst_cap) {
@@ -7993,6 +8117,18 @@ void ui_metal_destroy(UiMetal *m) {
     m->overlay_allocated = false;
     m->layer = nil;
     m->offscreen_tex = nil;
+    free(m->png_readback_buf);
+    m->png_readback_buf = NULL;
+    m->png_readback_cap = 0u;
+    if (m->png_cache) {
+        CFRelease(m->png_cache);
+        m->png_cache = NULL;
+    }
+    m->png_cache_gen = 0uLL;
+    if (m->png_srgb_space) {
+        CGColorSpaceRelease(m->png_srgb_space);
+        m->png_srgb_space = NULL;
+    }
     m->atlas_tex = nil;
     m->atlas_prev = nil;
     m->atlas_size = 0u;

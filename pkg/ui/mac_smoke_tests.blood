@@ -12,10 +12,38 @@ priv fn run(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { 
     std.sys.Process.run_status(cmd)?
 }
 
+priv fn mac_cc_base(sdk_args: [str]) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cc_override: Option<str> = std.sys.Env.var("BLOOD_CC")
+    match cc_override {
+        .Some(cc) if cc.len > 0u64 => {
+            let argv: Vec<str> = [cc]
+            let sdk_cmd: Vec<str> = ["xcrun"]
+            for a in sdk_args { sdk_cmd.push(a.clone()) }
+            sdk_cmd.push("--show-sdk-path")
+            let sdk = run(sdk_cmd)?
+            if sdk.status is .Code(0) {
+                let p = std.text.trim(sdk.stdout).clone()
+                if p.len > 0u64 {
+                    argv.push("-isysroot")
+                    argv.push(p)
+                }
+            }
+            argv
+        }
+        _ => {
+            let argv: Vec<str> = ["xcrun"]
+            for a in sdk_args { argv.push(a.clone()) }
+            argv.push("clang")
+            argv
+        }
+    }
+}
+
 priv fn build_mac_host(
     source: str, extra_flags: [str], out: str,
-) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
-    let argv: Vec<str> = ["xcrun", "clang", "-std=c23", "-Wall", "-Wextra", "-Werror", "-fobjc-arc"]
+) needs { std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let argv: Vec<str> = mac_cc_base([])?
+    for flag in ["-std=c23", "-Wall", "-Wextra", "-Werror", "-fobjc-arc"] { argv.push(flag.clone()) }
     for flag in extra_flags { argv.push(flag.clone()) }
     argv.push(source.clone())
     for host in ["pkg/ui/mac/shell_mac.m", "pkg/ui/mac/metal_mac.m", "pkg/ui/mac/a11y_mac.m"] {
@@ -55,16 +83,15 @@ priv fn run_mac_probe(
 priv fn check_math_mode_poison(
     wrapper: str, sdk_args: [str], target: str,
     min_def: str, old_max_def: str, new_max_def: str,
-) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
     std.sys.write_text(wrapper, std.text.join([
         "#import <Metal/Metal.h>",
         "#pragma GCC poison mathMode MTLMathModeSafe",
         "#include \"pkg/ui/mac/metal_mac.m\"\n",
     ], "\n"))?
-    let base: Vec<str> = ["xcrun"]
-    for arg in sdk_args { base.push(arg.clone()) }
+    let base: Vec<str> = mac_cc_base(sdk_args)?
     for arg in [
-        "clang", "-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+        "-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
         "-target", target.clone(), min_def.clone(), "-I.", "-Ipkg/ui/mac", "-fsyntax-only",
     ] { base.push(arg.clone()) }
     let old_argv = base.clone()
@@ -84,9 +111,13 @@ test "Mac hosts compile under Apple clang with current and macOS 14 SDK availabi
         let td = std.r#test.TempDir.with_prefix("ui_mac_sdk_math_mode")?
         defer std.r#test.TempDir.close_quiet(move td)
         for file in ["pkg/ui/mac/shell_mac.m", "pkg/ui/mac/metal_mac.m", "pkg/ui/mac/a11y_mac.m", "pkg/ui/mac/smoke_mac.m"] {
-            let out = run(["xcrun", "clang", "-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", file.clone()])?
+            let ok_argv = mac_cc_base([])?
+            for a in ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", file.clone()] { ok_argv.push(a.clone()) }
+            let out = run(ok_argv)?
             assert out.status is std.sys.Exit.Code { code: 0 }
-            let mrc = run(["xcrun", "clang", "-std=c23", "-fno-objc-arc", "-fsyntax-only", file.clone()])?
+            let mrc_argv = mac_cc_base([])?
+            for a in ["-std=c23", "-fno-objc-arc", "-fsyntax-only", file.clone()] { mrc_argv.push(a.clone()) }
+            let mrc = run(mrc_argv)?
             assert !(mrc.status is std.sys.Exit.Code { code: 0 }) && mrc.stderr.contains("pkg/ui/mac requires -fobjc-arc")
         }
         check_math_mode_poison(
@@ -157,8 +188,14 @@ test "ios/BloodViewController.m compiles and links all UIKit WindowHost ABI symb
         std.sys.write_text(drv,
             "#import <UIKit/UIKit.h>\n#include \"BloodApp.h\"\n#include \"ui_host_abi.h\"\nuint64_t blood_ios_open(const void *p, uint64_t n) { (void)p; (void)n; return 1; }\nbool blood_ios_close(uint64_t h) { (void)h; return true; }\nuint32_t blood_ios_event(uint64_t h, uint32_t k, uint32_t m, int32_t a, int32_t b, uint64_t now, bool r, const void *t, uint64_t tn) { (void)h; (void)k; (void)m; (void)a; (void)b; (void)now; (void)r; (void)t; (void)tn; return 0; }\nuint64_t blood_ios_snapshot(uint64_t h, void *out, uint64_t cap) { (void)h; (void)out; (void)cap; return 0; }\nuint64_t blood_last_trap_code(void) { return 0; }\nconst char *blood_last_trap_msg(void) { return \"\"; }\nint main(void) {\n    float fm[4] = { 0 };\n    uint64_t n = blood_ui_font_metrics(0, 13.0f, 0, fm, 4);\n    float w = blood_ui_measure_text(0, (const uint8_t *)\"Hi\", 2, 13.0f, 0, NULL, 0);\n    uint64_t fs = blood_ui_toggle_fullscreen(0);\n    uint64_t pf = blood_ui_present_frame(0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0, 0);\n    uint64_t a11y = blood_ui_a11y_update(0, NULL, 0, NULL, 0, NULL, 0, 0, 0);\n    uint64_t ann = blood_ui_a11y_announce(0, NULL, 0, 1);\n    return (n == 0 && w == 0.0f && fs == 0 && pf == 0 && a11y == 0 && ann == 0) ? 0 : 1;\n}\n"
         )?
-        let built = run([
-            "xcrun", "--sdk", "iphonesimulator", "clang", "-std=c23", "-fobjc-arc",
+        let ios_argv = mac_cc_base(["--sdk", "iphonesimulator"])?
+        let rt_res = run(["xcrun", "--sdk", "iphonesimulator", "clang", "--print-resource-dir"])?
+        let iossim_rt = if rt_res.status is .Code(0) {
+            let rdir = std.text.trim(rt_res.stdout).clone()
+            if rdir.len > 0u64 { "${rdir}/lib/darwin/libclang_rt.iossim.a" } else { "" }
+        } else { "" }
+        for a in [
+            "-std=c23", "-fobjc-arc",
             "-Wall", "-Wextra", "-Werror", "-target", "arm64-apple-ios17.4-simulator",
             "-I", inc, "-I", "pkg/ui", "-I", "pkg/ui/ios", "-I", "pkg/ui/mac",
             drv, "pkg/ui/ios/BloodViewController.m", "pkg/ui/mac/metal_mac.m",
@@ -166,7 +203,11 @@ test "ios/BloodViewController.m compiles and links all UIKit WindowHost ABI symb
             "-framework", "CoreText", "-framework", "CoreGraphics", "-framework", "ImageIO",
             "-framework", "UniformTypeIdentifiers", "-framework", "CoreVideo", "-framework", "IOSurface",
             "-o", bin,
-        ])?
+        ] { ios_argv.push(a.clone()) }
+        if iossim_rt.len > 0u64 && std.sys.Env.var("BLOOD_CC") is .Some(_) {
+            ios_argv.push(iossim_rt)
+        }
+        let built = run(ios_argv)?
         assert built.status is std.sys.Exit.Code { code: 0 }
         check_math_mode_poison(
             td.join("metal_math_mode.m")?, ["--sdk", "iphonesimulator"],

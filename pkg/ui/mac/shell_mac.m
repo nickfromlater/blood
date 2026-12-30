@@ -4749,6 +4749,16 @@ uint64_t blood_ui_screenshot(uint64_t host, const uint8_t *path, uint64_t path_l
     return ok ? 1u : 0u;
 }
 
+uint64_t blood_ui_screenshot_png(uint64_t host, uint8_t *dst, uint64_t dst_cap) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal) return 0uLL;
+    uint64_t n = 0uLL;
+    @autoreleasepool {
+        n = ui_metal_screenshot_png(s->metal, dst, dst_cap);
+    }
+    return n;
+}
+
 uint64_t blood_ui_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap) {
     BORROW_SHELL(s, host);
     if (!s || !s->metal) return 0uLL;

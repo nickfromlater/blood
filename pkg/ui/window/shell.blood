@@ -1019,6 +1019,33 @@ pub fn Window.screenshot(sh: ui.Window, path: str) -> bool needs { ui.WindowHost
     ui.WindowHost.screenshot(sh.core.host_handle(), pb.view_of()) == 1u64
 }
 
+/// Captures the latest presented or offscreen-rendered frame directly into memory as PNG bytes
+/// with zero disk I/O (reusing the host's per-generation PNG cache on unchanged frames).
+/// Returns an empty `Vec<u8>` when closed, unrendered, or unsupported.
+pub fn Window.screenshot_png(sh: ui.Window) -> Vec<u8> needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 { return Vec.new<u8>() }
+    let empty_buf: buf<u8> = std.buf.new<u8>()
+    let empty: [u8] = std.buf.slice_u8_mut(mut empty_buf, 0u64, 0u64)
+    let needed = ui.WindowHost.screenshot_png(sh.core.host_handle(), mut empty)
+    if needed == 0u64 { return Vec.new<u8>() }
+    let out = Vec.filled<u8>(needed, 0u8)
+    let wrote = ui.WindowHost.screenshot_png(sh.core.host_handle(), mut out)
+    if wrote == 0u64 || wrote > needed { return Vec.new<u8>() }
+    if wrote < needed { out.truncate(wrote) }
+    out
+}
+
+/// Encodes the latest presented or offscreen-rendered frame as PNG directly into caller-owned
+/// `dst` with zero Blood-side heap allocations. Returns `0` when closed/unrendered/unsupported,
+/// bytes written when `<= dst.len`, or the required PNG byte length (`> dst.len`) leaving `dst`
+/// untouched.
+@budget(max_heap_allocs: 0)
+pub fn Window.screenshot_png_into(sh: ui.Window, mut dst: [u8]) -> u64 needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 { 0u64 } else {
+        ui.WindowHost.screenshot_png(sh.core.host_handle(), mut dst)
+    }
+}
+
 /// Queries the backing target's physical pixel dimensions `(w, h)` with zero allocations
 /// (`PixelSize { w: 0, h: 0 }` when closed or headless without a GPU).
 @budget(max_heap_allocs: 0)
