@@ -2000,3 +2000,78 @@ test "Trial.take_tape without put_tape (or double take/put) yields Unknown(.Inte
         max_steps: 0u64, shrink_replays: 0u64, name: "opt" }, R4ZeroFailJudge {})
     assert opt_out is .Violated { id, .. } && id.suite_name() == .Some("opt")
 }
+
+priv linear struct LinearLease {
+    id: u64,
+}
+
+priv fn release_lease(move lease: LinearLease) {
+    let LinearLease { id: _ } = move lease
+}
+
+@derive(Copy)
+priv struct LinearLeaseModel {}
+
+@derive(Copy, Eq, Hash)
+priv enum LeaseAct { Acquire, Release }
+
+impl verify.Model<bool, LeaseAct> for LinearLeaseModel {
+    fn init(_m: LinearLeaseModel, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: LinearLeaseModel, held: bool, mut out: Vec<LeaseAct>) {
+        if held { out.push(.Release) } else { out.push(.Acquire) }
+    }
+    fn step(_m: LinearLeaseModel, held: bool, a: LeaseAct) -> Option<bool> {
+        match a {
+            .Acquire => if !held { .Some(true) } else { .None },
+            .Release => if held { .Some(false) } else { .None },
+        }
+    }
+}
+
+impl verify.Named<LeaseAct> for LinearLeaseModel {
+    fn action_name(_m: LinearLeaseModel, a: LeaseAct) -> str {
+        match a { .Acquire => "acquire", .Release => "release" }
+    }
+}
+
+priv struct LinearLeaseSut {
+    lease: Option<LinearLease>,
+}
+
+priv fn clear_linear_lease(mut sut: LinearLeaseSut) {
+    let old = std.mem.replace(mut sut.lease, .None)
+    if move old is .Some(l) { release_lease(move l) }
+}
+
+impl verify.Sut<bool, LeaseAct> for LinearLeaseSut {
+    fn reset(mut sut: LinearLeaseSut) {
+        clear_linear_lease(mut sut)
+    }
+    fn apply(mut sut: LinearLeaseSut, a: LeaseAct) fails { verify.Refused } {
+        match a {
+            .Acquire => {
+                if sut.lease.is_some() { fail verify.Refused {} }
+                let old = std.mem.replace(mut sut.lease, .Some(LinearLease { id: 1u64 }))
+                if move old is .Some(l) { release_lease(move l) }
+            },
+            .Release => {
+                let old = std.mem.replace(mut sut.lease, .None)
+                let .Some(l) = move old else { fail verify.Refused {} }
+                release_lease(move l)
+            },
+        }
+    }
+    fn observe(sut: LinearLeaseSut) -> bool {
+        sut.lease.is_some()
+    }
+}
+
+test "Spec.conform accepts a linear-resource Sut via ?Discard" {
+    let sp = verify.spec<LinearLeaseModel, bool, LeaseAct>(LinearLeaseModel {})
+    let space = sp.explore(.{ name: "linear_lease" })
+    let sut = LinearLeaseSut { lease: .None }
+    sp.conform(space, mut sut, .{ name: "linear_lease_sut" })
+    clear_linear_lease(mut sut)
+    let LinearLeaseSut { lease } = move sut
+    if move lease is .Some(l) { release_lease(move l) }
+}

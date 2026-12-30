@@ -196,7 +196,7 @@ priv fn conform_verdict<M, S, A: std.Clone>(name: str, g: Space<S, A, Exact<M, S
 }
 
 /// Whether the code takes `a`.
-priv fn applied<T: Sut<S, A>, S, A>(mut sut: T, a: A) -> bool {
+priv fn applied<T: Sut<S, A> + ?Discard, S, A>(mut sut: T, a: A) -> bool {
     try { Sut.apply(mut sut, a)?; true } catch { Refused { .. } => false }
 }
 
@@ -236,7 +236,7 @@ priv fn csr_prefix<A: std.Clone>(
 
 /// Resets `sut` and replays `back`, verifying the SUT starts at `home` and reaches each expected
 /// intermediate model state in `back_states` before a target action is evaluated.
-priv fn replay_prefix<M, T: Sut<S, A>, S: std.Clone + std.Eq, A: std.Clone>(
+priv fn replay_prefix<M, T: Sut<S, A> + ?Discard, S: std.Clone + std.Eq, A: std.Clone>(
     mut sut: T,
     g: Space<S, A, Exact<M, S>>,
     home: StateId,
@@ -264,7 +264,7 @@ priv fn replay_prefix<M, T: Sut<S, A>, S: std.Clone + std.Eq, A: std.Clone>(
 
 /// Resets `sut`, replays `back` verifying every prefix state, and then takes `a`: verifies
 /// acceptance matches `expect_accepted` and `observe(sut) == want`.
-priv fn replay_after_prefix<M, T: Sut<S, A>, S: std.Clone + std.Eq, A: std.Clone>(
+priv fn replay_after_prefix<M, T: Sut<S, A> + ?Discard, S: std.Clone + std.Eq, A: std.Clone>(
     mut sut: T,
     g: Space<S, A, Exact<M, S>>,
     home: StateId,
@@ -291,7 +291,7 @@ priv fn replay_after_prefix<M, T: Sut<S, A>, S: std.Clone + std.Eq, A: std.Clone
 /// against code that cannot save, each from a fresh reset along the state's own shortest prefix.
 /// Graph closure is validated before either mode drives the SUT: an edge landing outside the states
 /// the walk recorded is refused as `Proof.Unknown` (matching `refine_in`).
-priv fn conform_in<M: Model<S, A> + Named<A>, T: Sut<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+priv fn conform_in<M: Model<S, A> + Named<A>, T: Sut<S, A> + ?Discard, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
     name: str,
     m: M,
     g: Space<S, A, Exact<M, S>>,
@@ -454,7 +454,7 @@ priv enum RefineEdge {
 /// (where `project(observe(sut)) == s`) up to `max_stutter` times and enqueueing every distinct
 /// intermediate stuttering realization under `s_id`. Stops immediately with `RefineEdge.Capped`
 /// when `record_concrete` refuses a new intermediate realization due to `cap`.
-priv fn refine_edge<T: Sut<I, A> + Snapshot<Snap>, S: std.Clone + std.Eq, A: std.Clone, I: std.Eq, Snap: std.Eq>(
+priv fn refine_edge<T: Sut<I, A> + Snapshot<Snap> + ?Discard, S: std.Clone + std.Eq, A: std.Clone, I: std.Eq, Snap: std.Eq>(
     mut sut: T,
     s_id: StateId,
     s: S,
@@ -568,7 +568,7 @@ priv fn find_concrete<A, I: std.Eq, Snap: std.Eq>(nodes: Vec<ConcreteNode<A, I, 
     Option.None
 }
 
-priv fn sut_at_node<T: Sut<I, A> + Snapshot<Snap>, A, I: std.Eq, Snap: std.Eq>(
+priv fn sut_at_node<T: Sut<I, A> + Snapshot<Snap> + ?Discard, A, I: std.Eq, Snap: std.Eq>(
     sut: T,
     nodes: Vec<ConcreteNode<A, I, Snap>>,
     idx: u64,
@@ -578,7 +578,7 @@ priv fn sut_at_node<T: Sut<I, A> + Snapshot<Snap>, A, I: std.Eq, Snap: std.Eq>(
 
 /// Restores `nodes[idx]` and verifies both `observe(sut)` and `Snapshot.save(sut)` match it.
 /// Records `restored_from_other` when the restore transitioned from a distinct concrete realization.
-priv fn restore_checked<T: Sut<I, A> + Snapshot<Snap>, A, I: std.Eq, Snap: std.Clone + std.Eq>(
+priv fn restore_checked<T: Sut<I, A> + Snapshot<Snap> + ?Discard, A, I: std.Eq, Snap: std.Clone + std.Eq>(
     mut sut: T,
     mut nodes: Vec<ConcreteNode<A, I, Snap>>,
     idx: u64,
@@ -605,7 +605,7 @@ priv fn find_other_realization<A, I: std.Eq, Snap: std.Eq>(nodes: Vec<ConcreteNo
 /// Exercises `Snapshot.restore` for every saved realization from a genuinely different reachable
 /// realization whenever at least two distinct realizations exist (so a no-op restore cannot pass
 /// on a single-edge or single-action graph), or once in place when only one realization exists.
-priv fn verify_restores<T: Sut<I, A> + Snapshot<Snap>, A, I: std.Eq, Snap: std.Clone + std.Eq>(
+priv fn verify_restores<T: Sut<I, A> + Snapshot<Snap> + ?Discard, A, I: std.Eq, Snap: std.Clone + std.Eq>(
     mut sut: T,
     mut nodes: Vec<ConcreteNode<A, I, Snap>>,
     mut any_restore: bool,
@@ -658,7 +658,7 @@ priv fn verify_restores<T: Sut<I, A> + Snapshot<Snap>, A, I: std.Eq, Snap: std.C
 ///   cap returns `Proof.Unknown` naming which limit was hit, never a false `Proof.Proved`.
 /// - Verifies `Snapshot.restore` restores both `observe(sut)` and `Snapshot.save(sut)` cleanly
 ///   (`conform.restore` on drift).
-priv fn refine_in<M: Model<S, A> + Named<A>, T: Sut<I, A> + Snapshot<Snap>, S: std.Clone + std.Eq + std.Hash, A: std.Clone + std.Eq + std.Storable, I: std.Clone + std.Eq + std.Storable, Snap: std.Clone + std.Eq + std.Storable>(
+priv fn refine_in<M: Model<S, A> + Named<A>, T: Sut<I, A> + Snapshot<Snap> + ?Discard, S: std.Clone + std.Eq + std.Hash, A: std.Clone + std.Eq + std.Storable, I: std.Clone + std.Eq + std.Storable, Snap: std.Clone + std.Eq + std.Storable>(
     name: str,
     m: M,
     g: Space<S, A, Exact<M, S>>,
@@ -794,7 +794,7 @@ priv fn refine_in<M: Model<S, A> + Named<A>, T: Sut<I, A> + Snapshot<Snap>, S: s
 /// `Proof.Violated` (`Witness.Edge`) on reset drift or an edge refusal/acceptance/drift;
 /// `Proof.Unknown` for `.IncompleteSpace` (unexhausted walk, root/edge mismatch, multiple roots,
 /// or reset landing on another legal root) or `.Internal`.
-pub fn Spec.try_conform<M: Model<S, A> + Named<A>, T: Sut<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+pub fn Spec.try_conform<M: Model<S, A> + Named<A>, T: Sut<S, A> + ?Discard, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
     s: Spec<M, S, A, Exact<M, S>>,
     g: Space<S, A, Exact<M, S>>,
     mut sut: T,
@@ -808,7 +808,7 @@ pub fn Spec.try_conform<M: Model<S, A> + Named<A>, T: Sut<S, A>, S: std.Clone + 
 ///
 /// Callers inspecting `ProofStats`, expecting `Violated` / `Unknown`, or feeding `verify.breaks`
 /// must call `Spec.try_conform`.
-pub fn Spec.conform<M: Model<S, A> + Named<A>, T: Sut<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+pub fn Spec.conform<M: Model<S, A> + Named<A>, T: Sut<S, A> + ?Discard, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
     s: Spec<M, S, A, Exact<M, S>>,
     g: Space<S, A, Exact<M, S>>,
     mut sut: T,
@@ -835,7 +835,7 @@ pub fn Spec.conform<M: Model<S, A> + Named<A>, T: Sut<S, A>, S: std.Clone + std.
 /// cap `max(16 * states, 4096)`), or `.Internal`.
 pub fn Spec.try_refine<
     M: Model<S, A> + Named<A>,
-    T: Sut<I, A> + Snapshot<Snap>,
+    T: Sut<I, A> + Snapshot<Snap> + ?Discard,
     S: std.Clone + std.Eq + std.Hash,
     A: std.Clone + std.Eq + std.Storable,
     I: std.Clone + std.Eq + std.Storable,
@@ -854,7 +854,7 @@ pub fn Spec.try_refine<
 /// Fail-by-default shell over `Spec.try_refine`, asserting `Proof.assert_proved()`.
 pub fn Spec.refine<
     M: Model<S, A> + Named<A>,
-    T: Sut<I, A> + Snapshot<Snap>,
+    T: Sut<I, A> + Snapshot<Snap> + ?Discard,
     S: std.Clone + std.Eq + std.Hash,
     A: std.Clone + std.Eq + std.Storable,
     I: std.Clone + std.Eq + std.Storable,
@@ -880,7 +880,7 @@ pub fn Spec.refine<
 /// realization cannot leak a stale output or trigger `ConformRestore`).
 pub fn Spec.try_refine_out<
     M: Model<S, A> + Named<A>,
-    T: Sut<I, A> + Snapshot<Snap>,
+    T: Sut<I, A> + Snapshot<Snap> + ?Discard,
     S: std.Clone + std.Eq + std.Hash,
     A: std.Clone + std.Eq + std.Storable,
     I: std.Clone + std.Eq + std.Storable,
@@ -900,7 +900,7 @@ pub fn Spec.try_refine_out<
 /// Fail-by-default shell over `Spec.try_refine_out`, asserting `Proof.assert_proved()`.
 pub fn Spec.refine_out<
     M: Model<S, A> + Named<A>,
-    T: Sut<I, A> + Snapshot<Snap>,
+    T: Sut<I, A> + Snapshot<Snap> + ?Discard,
     S: std.Clone + std.Eq + std.Hash,
     A: std.Clone + std.Eq + std.Storable,
     I: std.Clone + std.Eq + std.Storable,
