@@ -605,6 +605,18 @@ pub extern service WindowHost {
     /// `dst.len() >= len`, or the required PNG byte length (`> dst.len()`, including empty probe)
     /// leaving `dst` untouched.
     fn screenshot_png(host: u64, mut dst: [u8]) -> u64 = "blood_ui_screenshot_png"
+    /// Encodes a physical-pixel region `(x, y, w, h)` (`w == 0 || h == 0` = full frame) into PNG
+    /// bytes in `dst`, optionally drawing highlight overlays from `annots` (`rect = [x, y, w, h]`
+    /// in physical pixels, `radii = [r, g, b, thickness_px]`). Uses size-probe/copy contract.
+    fn screenshot_region_png(
+        host: u64,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        annots: [ui.engine.ClipRect],
+        mut dst: [u8],
+    ) -> u64 = "blood_ui_screenshot_region_png"
     fn read_pixels(host: u64, mut dst: [u8]) -> u64 = "blood_ui_read_pixels"
     fn display_at_pointer(host: u64, mut out: [ui.DisplayMetrics]) -> u64 = "blood_ui_display_at_pointer"
     fn window_display(host: u64, mut out: [ui.DisplayMetrics]) -> u64 = "blood_ui_window_display"
@@ -727,7 +739,7 @@ priv fn host_abi_c_protos() -> str {
 }
 
 /// `ui_host_abi_gen.h`: the C declarations for `DisplayMetrics`, `A11yNode`, `ImeCursor`, and
-/// the 63 `WindowHost` `blood_ui_*` prototypes, derived from Blood via `@derive(abi.C)`.
+/// the 64 `WindowHost` `blood_ui_*` prototypes, derived from Blood via `@derive(abi.C)`.
 /// `window_host_tests.blood` verifies the checked-in header matches this output byte-for-byte.
 pub fn host_abi_c_header() -> str {
     let dm: Option<ui.DisplayMetrics> = .None

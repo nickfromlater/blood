@@ -1,0 +1,563 @@
+/// Binary Metal Display List (`BMDL v1`) and Touch Input (`BMTI v1`) wire codec + non-blocking
+/// TCP mirror server streaming ~6-12 KiB native GPU frames directly to iOS `BloodMetalMirror`.
+namespace ui.agent
+
+pub const BMDL_VERSION: u16 = 1u16
+pub const BMDL_HEADER_BYTES: u64 = 64u64
+pub const BMTI_PACKET_BYTES: u64 = 32u64
+
+/// Flags bit 0 in `BmdlHeader.flags`: `1` = light theme, `0` = dark theme.
+pub const BMDL_FLAG_LIGHT: u16 = 1u16
+
+/// Input event sent from an iOS/remote Metal Mirror client back to the host Blood app.
+@derive(Copy, Eq)
+pub enum MirrorInput {
+    Resize { width_pt: f32, height_pt: f32, scale: f32, safe_top_pt: f32, client_ts_ns: u64 }
+    TouchDown { x: f32, y: f32, client_ts_ns: u64 }
+    TouchMove { x: f32, y: f32, client_ts_ns: u64 }
+    TouchUp { x: f32, y: f32, client_ts_ns: u64 }
+    TouchCancel { client_ts_ns: u64 }
+    Scroll { dx: f32, dy: f32, x: f32, y: f32, client_ts_ns: u64 }
+    Theme { light: bool, client_ts_ns: u64 }
+    Ping { client_ts_ns: u64 }
+}
+
+/// Parameters for encoding one `BMDL v1` frame packet.
+@derive(Copy)
+pub struct BmdlFrameMeta {
+    pub width_pt: f32 = 680.0
+    pub height_pt: f32 = 684.0
+    pub light: bool = false
+    pub frame_gen: u64 = 0u64
+    pub server_ts_ns: u64 = 0u64
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, (v & 0xFFFF_FFFFu64).to_u32())
+    push_u32_le(mut out, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+priv fn push_f32x2_le(mut out: Vec<u8>, v: simd<f32, 2>) {
+    let a = std.simd.f32x2.to_array(v)
+    push_f32_le(mut out, a[0])
+    push_f32_le(mut out, a[1])
+}
+
+priv fn push_f32x4_le(mut out: Vec<u8>, v: simd<f32, 4>) {
+    let a = std.simd.f32x4.to_array(v)
+    push_f32_le(mut out, a[0])
+    push_f32_le(mut out, a[1])
+    push_f32_le(mut out, a[2])
+    push_f32_le(mut out, a[3])
+}
+
+priv fn push_f16x4_le(mut out: Vec<u8>, v: simd<f16, 4>) {
+    let a = std.simd.f16x4.to_array(v)
+    push_u16_le(mut out, std.f16.to_bits(a[0]))
+    push_u16_le(mut out, std.f16.to_bits(a[1]))
+    push_u16_le(mut out, std.f16.to_bits(a[2]))
+    push_u16_le(mut out, std.f16.to_bits(a[3]))
+}
+
+priv fn push_u32x4_le(mut out: Vec<u8>, v: simd<u32, 4>) {
+    let a = std.simd.u32x4.to_array(v)
+    push_u32_le(mut out, a[0])
+    push_u32_le(mut out, a[1])
+    push_u32_le(mut out, a[2])
+    push_u32_le(mut out, a[3])
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    read_u32_le(b, off).to_u64() | (read_u32_le(b, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn read_f32_le(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(b, off))
+}
+
+/// Encodes `fb` and `decl_bytes` into a length-prefixed `BMDL v1` binary frame matching
+/// `pkg/ui/mac/ui_types.h` byte-for-byte with natural 16-byte alignment for zero-copy iOS Metal.
+pub fn encode_bmdl_frame(
+    fb: ui.engine.FrameBuffers,
+    decl_bytes: [u8],
+    meta: BmdlFrameMeta,
+) -> Vec<u8> {
+    let text_slice = if fb.text.len() > 0u64 { fb.text.view_of() } else { decl_bytes }
+    let qn = fb.quads.len()
+    let tn = fb.tris.len()
+    let icn = fb.icons.len()
+    let rn = fb.runs.len()
+    let sn = fb.strokes.len()
+    let imn = fb.images.len()
+    let cn = fb.clips.len()
+    let txlen = text_slice.len
+
+    let body_len = BMDL_HEADER_BYTES
+        + qn * 80u64
+        + tn * 64u64
+        + icn * 48u64
+        + rn * 64u64
+        + sn * 64u64
+        + imn * 64u64
+        + cn * 32u64
+        + txlen
+
+    let out = Vec.with_capacity<u8>(4u64 + body_len)
+    // 4-byte length prefix
+    push_u32_le(mut out, body_len.to_u32())
+
+    // 64-byte BmdlHeader
+    out.push(0x42u8) // 'B'
+    out.push(0x4Du8) // 'M'
+    out.push(0x44u8) // 'D'
+    out.push(0x4Cu8) // 'L'
+    push_u16_le(mut out, BMDL_VERSION)
+    push_u16_le(mut out, if meta.light { BMDL_FLAG_LIGHT } else { 0u16 })
+    push_u64_le(mut out, meta.frame_gen)
+    push_f32_le(mut out, meta.width_pt)
+    push_f32_le(mut out, meta.height_pt)
+    push_u32_le(mut out, qn.to_u32())
+    push_u32_le(mut out, tn.to_u32())
+    push_u32_le(mut out, icn.to_u32())
+    push_u32_le(mut out, rn.to_u32())
+    push_u32_le(mut out, sn.to_u32())
+    push_u32_le(mut out, imn.to_u32())
+    push_u32_le(mut out, cn.to_u32())
+    push_u32_le(mut out, txlen.to_u32())
+    push_u64_le(mut out, meta.server_ts_ns)
+
+    // QuadInst (80 B each)
+    for q in fb.quads {
+        push_f32x4_le(mut out, q.rect)
+        push_f32x4_le(mut out, q.clip)
+        push_u32_le(mut out, q.kind)
+        push_u32_le(mut out, q.flags)
+        push_f16x4_le(mut out, q.radii)
+        push_f16x4_le(mut out, q.border)
+        push_f16x4_le(mut out, q.fill)
+        push_f16x4_le(mut out, q.second_ink)
+        push_f16x4_le(mut out, q.shadow)
+    }
+
+    // TriInst (64 B each)
+    for t in fb.tris {
+        push_f32x2_le(mut out, t.a)
+        push_f32x2_le(mut out, t.b)
+        push_f32x2_le(mut out, t.c)
+        push_f16x4_le(mut out, t.ink_a)
+        push_f16x4_le(mut out, t.ink_b)
+        push_f16x4_le(mut out, t.ink_c)
+        push_u32x4_le(mut out, t.meta)
+    }
+
+    // IconRun (48 B each)
+    for ic in fb.icons {
+        push_f32x4_le(mut out, ic.rect)
+        push_f32x4_le(mut out, ic.clip)
+        push_u32_le(mut out, ic.byte_off)
+        push_u32_le(mut out, ic.byte_len)
+        push_u16_le(mut out, ic.size_milli)
+        out.push(ic.kind)
+        out.push(ic.weight)
+        out.push(ic.rgba[0])
+        out.push(ic.rgba[1])
+        out.push(ic.rgba[2])
+        out.push(ic.rgba[3])
+    }
+
+    // TextRun (64 B each)
+    for r in fb.runs {
+        push_f32x4_le(mut out, r.rect)
+        push_f32x4_le(mut out, r.clip)
+        push_u32_le(mut out, r.byte_off)
+        push_u32_le(mut out, r.byte_len)
+        push_u16_le(mut out, r.size_milli)
+        out.push(r.face)
+        out.push(r.align)
+        out.push(r.rgba[0])
+        out.push(r.rgba[1])
+        out.push(r.rgba[2])
+        out.push(r.rgba[3])
+        push_f32x2_le(mut out, r.shift)
+        push_f32_le(mut out, r.loose)
+        push_f32_le(mut out, r.fade_y)
+    }
+
+    // StrokeInst (64 B each)
+    for s in fb.strokes {
+        push_f32x4_le(mut out, s.ctrl)
+        push_f32x4_le(mut out, s.end_w)
+        push_f16x4_le(mut out, s.arc)
+        push_f16x4_le(mut out, s.ink)
+        push_u32x4_le(mut out, s.meta)
+    }
+
+    // ImageInst (64 B each)
+    for im in fb.images {
+        push_f32x4_le(mut out, im.rect)
+        push_f32x4_le(mut out, im.clip)
+        push_f32x4_le(mut out, im.uv)
+        push_f16x4_le(mut out, im.tint)
+        push_u32_le(mut out, im.image)
+        push_u32_le(mut out, im.flags)
+    }
+
+    // ClipRect (32 B each)
+    for c in fb.clips {
+        push_f32x4_le(mut out, c.rect)
+        push_f32x4_le(mut out, c.radii)
+    }
+
+    // UTF-8 text bytes
+    for i in 0u64..txlen {
+        out.push(text_slice[i])
+    }
+
+    out
+}
+
+/// Encodes one 32-byte `BMTI v1` client-to-server input packet (with 4-byte length prefix = 32).
+pub fn encode_bmti_packet(ev: MirrorInput) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(36u64)
+    push_u32_le(mut out, BMTI_PACKET_BYTES.to_u32())
+    out.push(0x42u8) // 'B'
+    out.push(0x4Du8) // 'M'
+    out.push(0x54u8) // 'T'
+    out.push(0x49u8) // 'I'
+    push_u16_le(mut out, BMDL_VERSION)
+    match ev {
+        .Resize { width_pt, height_pt, scale, safe_top_pt, client_ts_ns } => {
+            push_u16_le(mut out, 1u16)
+            push_f32_le(mut out, width_pt)
+            push_f32_le(mut out, height_pt)
+            push_f32_le(mut out, scale)
+            push_f32_le(mut out, safe_top_pt)
+            push_u64_le(mut out, client_ts_ns)
+        }
+        .TouchDown { x, y, client_ts_ns } => {
+            push_u16_le(mut out, 2u16)
+            push_f32_le(mut out, x)
+            push_f32_le(mut out, y)
+            push_f32_le(mut out, 0.0)
+            push_f32_le(mut out, 0.0)
+            push_u64_le(mut out, client_ts_ns)
+        }
+        .TouchMove { x, y, client_ts_ns } => {
+            push_u16_le(mut out, 3u16)
+            push_f32_le(mut out, x)
+            push_f32_le(mut out, y)
+            push_f32_le(mut out, 0.0)
+            push_f32_le(mut out, 0.0)
+            push_u64_le(mut out, client_ts_ns)
+        }
+        .TouchUp { x, y, client_ts_ns } => {
+            push_u16_le(mut out, 4u16)
+            push_f32_le(mut out, x)
+            push_f32_le(mut out, y)
+            push_f32_le(mut out, 0.0)
+            push_f32_le(mut out, 0.0)
+            push_u64_le(mut out, client_ts_ns)
+        }
+        .TouchCancel { client_ts_ns } => {
+            push_u16_le(mut out, 5u16)
+            push_f32_le(mut out, 0.0)
+            push_f32_le(mut out, 0.0)
+            push_f32_le(mut out, 0.0)
+            push_f32_le(mut out, 0.0)
+            push_u64_le(mut out, client_ts_ns)
+        }
+        .Scroll { dx, dy, x, y, client_ts_ns } => {
+            push_u16_le(mut out, 6u16)
+            push_f32_le(mut out, dx)
+            push_f32_le(mut out, dy)
+            push_f32_le(mut out, x)
+            push_f32_le(mut out, y)
+            push_u64_le(mut out, client_ts_ns)
+        }
+        .Theme { light, client_ts_ns } => {
+            push_u16_le(mut out, 7u16)
+            push_f32_le(mut out, if light { 1.0 } else { 0.0 })
+            push_f32_le(mut out, 0.0)
+            push_f32_le(mut out, 0.0)
+            push_f32_le(mut out, 0.0)
+            push_u64_le(mut out, client_ts_ns)
+        }
+        .Ping { client_ts_ns } => {
+            push_u16_le(mut out, 8u16)
+            push_f32_le(mut out, 0.0)
+            push_f32_le(mut out, 0.0)
+            push_f32_le(mut out, 0.0)
+            push_f32_le(mut out, 0.0)
+            push_u64_le(mut out, client_ts_ns)
+        }
+    }
+    out
+}
+
+/// Decodes one 32-byte `BMTI v1` packet body (without the 4-byte length prefix).
+pub fn decode_bmti_body(body: [u8]) -> Option<MirrorInput> {
+    if body.len != BMTI_PACKET_BYTES { return .None }
+    if body[0] != 0x42u8 || body[1] != 0x4Du8 || body[2] != 0x54u8 || body[3] != 0x49u8 { return .None }
+    if read_u16_le(body, 4u64) != BMDL_VERSION { return .None }
+    let kind = read_u16_le(body, 6u64)
+    let a = read_f32_le(body, 8u64)
+    let b = read_f32_le(body, 12u64)
+    let c = read_f32_le(body, 16u64)
+    let d = read_f32_le(body, 20u64)
+    let ts = read_u64_le(body, 24u64)
+    match kind {
+        1u16 => .Some(.Resize { width_pt: a, height_pt: b, scale: c, safe_top_pt: d, client_ts_ns: ts }),
+        2u16 => .Some(.TouchDown { x: a, y: b, client_ts_ns: ts }),
+        3u16 => .Some(.TouchMove { x: a, y: b, client_ts_ns: ts }),
+        4u16 => .Some(.TouchUp { x: a, y: b, client_ts_ns: ts }),
+        5u16 => .Some(.TouchCancel { client_ts_ns: ts }),
+        6u16 => .Some(.Scroll { dx: a, dy: b, x: c, y: d, client_ts_ns: ts }),
+        7u16 => .Some(.Theme { light: a > 0.5, client_ts_ns: ts }),
+        8u16 => .Some(.Ping { client_ts_ns: ts }),
+        _ => .None,
+    }
+}
+
+priv struct MirrorPeer {
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    rx_off: u64 = 0u64
+    alive: bool = true
+}
+
+/// Non-blocking TCP server that broadcasts `BMDL v1` Metal display lists to connected iOS
+/// `BloodMetalMirror` clients and drains reverse `BMTI v1` touch/resize events.
+pub struct MirrorServer {
+    listener: std.os.Fd
+    pub port: u16
+    peers: Vec<MirrorPeer>
+    pub last_frame: Vec<u8>
+    pub frames_sent: u64 = 0u64
+    pub bytes_sent: u64 = 0u64
+}
+
+pub fn MirrorServer.bind(port: u16, loopback_only: bool) -> MirrorServer needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = if loopback_only {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7F00_0001u32), port)
+    } else {
+        std.sys.SocketAddr.unspecified(port)
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 16 })?
+    match try std.sys.Net.set_nonblocking(listener, true) {
+        .Ok(_) => ()
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+    let actual_port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+    MirrorServer {
+        listener,
+        port: actual_port,
+        peers: Vec.new<MirrorPeer>(),
+        last_frame: Vec.new<u8>(),
+    }
+}
+
+pub fn MirrorServer.close(move srv: MirrorServer) needs { std.sys.Net } {
+    srv.peers.drain_with(|move p| {
+        std.sys.Net.close_quiet(move p.fd)
+    })
+    std.sys.Net.close_quiet(move srv.listener)
+}
+
+pub fn MirrorServer.peer_count(srv: MirrorServer) -> u64 {
+    let count = 0u64
+    for i in 0u64..srv.peers.len() {
+        if srv.peers[i].alive { count += 1u64 }
+    }
+    count
+}
+
+priv fn send_all_nonblocking(fd: std.os.Fd, payload: [u8]) -> bool needs { std.sys.Net } {
+    if payload.len == 0u64 { return true }
+    let tx = std.bytes.Bytes.from_vec(payload.to_vec())
+    let sent = 0u64
+    let retries = 0u64
+    while sent < payload.len {
+        match try std.sys.Net.send_from(fd, tx, sent) {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                sent += n
+            }
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.WouldBlock && retries < 200u64 {
+                    retries += 1u64
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Accepts any pending iOS mirror connections and immediately sends them `last_frame` if available.
+pub fn MirrorServer.accept_pending(mut srv: MirrorServer) -> u64 needs { std.sys.Net } {
+    let accepted = 0u64
+    loop {
+        match try std.sys.Net.accept_nonblocking(srv.listener) {
+            .Ok(fd) => {
+                let nb_ok = (try std.sys.Net.set_nonblocking(fd, true)) is .Ok(_)
+                let ok = if !nb_ok {
+                    false
+                } else if srv.last_frame.len() > 0u64 {
+                    let sent = send_all_nonblocking(fd, srv.last_frame.view_of())
+                    if sent {
+                        srv.frames_sent += 1u64
+                        srv.bytes_sent += srv.last_frame.len()
+                    }
+                    sent
+                } else {
+                    true
+                }
+                if ok {
+                    srv.peers.push(MirrorPeer { fd, rx: std.bytes.Bytes.new() })
+                    accepted += 1u64
+                } else {
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+            .Err(_) => break,
+        }
+    }
+    accepted
+}
+
+/// Stores `packet` as `last_frame` and broadcasts it to every connected iOS mirror client.
+pub fn MirrorServer.broadcast(mut srv: MirrorServer, move packet: Vec<u8>) -> u64 needs { std.sys.Net } {
+    let _ = srv.accept_pending()
+    let delivered = 0u64
+    for i in 0u64..srv.peers.len() {
+        if !srv.peers[i].alive { continue }
+        if send_all_nonblocking(srv.peers[i].fd, packet.view_of()) {
+            delivered += 1u64
+            srv.frames_sent += 1u64
+            srv.bytes_sent += packet.len()
+        } else {
+            srv.peers[i].alive = false
+        }
+    }
+    srv.last_frame = move packet
+    srv.prune_dead()
+    delivered
+}
+
+priv fn MirrorServer.prune_dead(mut srv: MirrorServer) needs { std.sys.Net } {
+    let i = 0u64
+    while i < srv.peers.len() {
+        if !srv.peers[i].alive {
+            let ok = try {
+                let p = srv.peers.swap_remove(i)?
+                std.sys.Net.close_quiet(move p.fd)
+                true
+            } catch {
+                std.NotFound {} => false
+            }
+            if !ok { break }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Non-blockingly drains any incoming `BMTI v1` touch/resize/theme events from connected clients.
+pub fn MirrorServer.poll_inputs(mut srv: MirrorServer) -> Vec<MirrorInput> needs { std.sys.Net } {
+    let _ = srv.accept_pending()
+    let events = Vec.new<MirrorInput>()
+    for i in 0u64..srv.peers.len() {
+        if !srv.peers[i].alive { continue }
+        let rx = std.mem.replace(mut srv.peers[i].rx, std.bytes.Bytes.new())
+        let rx_off = srv.peers[i].rx_off
+        let alive = true
+        loop {
+            match try std.sys.Net.recv_upto(srv.peers[i].fd, mut rx, 4096u64) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        alive = false
+                        break
+                    }
+                }
+                .Err(err) => {
+                    if err.kind is std.sys.IoKind.WouldBlock {
+                        break
+                    } else {
+                        alive = false
+                        break
+                    }
+                }
+            }
+        }
+        // Parse length-prefixed 32-byte BMTI packets out of rx[rx_off..]
+        loop {
+            let avail = rx.len() - rx_off
+            if avail < 4u64 { break }
+            let view = rx.view_of()
+            let plen = read_u32_le(view, rx_off).to_u64()
+            if plen != BMTI_PACKET_BYTES {
+                alive = false
+                break
+            }
+            if avail < 4u64 + plen { break }
+            let body = view[(rx_off + 4u64)..(rx_off + 4u64 + plen)]
+            if decode_bmti_body(body) is .Some(ev) {
+                events.push(ev)
+            }
+            rx_off += 4u64 + plen
+        }
+        // Amortized compaction
+        let rem = rx.len() - rx_off
+        if rx_off >= rem && rx_off > 0u64 {
+            if rem == 0u64 {
+                rx.clear()
+            } else {
+                rx.copy_within(0u64, rx_off, rem)
+                rx.truncate(rem)
+            }
+            rx_off = 0u64
+        }
+        srv.peers[i].rx = move rx
+        srv.peers[i].rx_off = rx_off
+        srv.peers[i].alive = alive
+    }
+    srv.prune_dead()
+    events
+}

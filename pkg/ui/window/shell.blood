@@ -1046,6 +1046,53 @@ pub fn Window.screenshot_png_into(sh: ui.Window, mut dst: [u8]) -> u64 needs { u
     }
 }
 
+/// Physical-pixel crop box (`w == 0 || h == 0` captures the full backing texture).
+@derive(Copy, Eq)
+pub struct PixelCrop {
+    pub x: u32 = 0u32
+    pub y: u32 = 0u32
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+}
+
+/// Encodes a cropped physical-pixel region (and/or highlight overlay boxes in `annots`)
+/// directly into memory as PNG bytes with zero disk I/O.
+pub fn Window.screenshot_region_png(
+    sh: ui.Window,
+    crop: ui.PixelCrop,
+    annots: [ui.engine.ClipRect],
+) -> Vec<u8> needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 { return Vec.new<u8>() }
+    let empty_buf: buf<u8> = std.buf.new<u8>()
+    let empty: [u8] = std.buf.slice_u8_mut(mut empty_buf, 0u64, 0u64)
+    let needed = ui.WindowHost.screenshot_region_png(
+        sh.core.host_handle(), crop.x, crop.y, crop.w, crop.h, annots, mut empty,
+    )
+    if needed == 0u64 { return Vec.new<u8>() }
+    let out = Vec.filled<u8>(needed, 0u8)
+    let wrote = ui.WindowHost.screenshot_region_png(
+        sh.core.host_handle(), crop.x, crop.y, crop.w, crop.h, annots, mut out,
+    )
+    if wrote == 0u64 || wrote > needed { return Vec.new<u8>() }
+    if wrote < needed { out.truncate(wrote) }
+    out
+}
+
+/// Zero-allocation region/annotated PNG capture into caller-owned `dst`.
+@budget(max_heap_allocs: 0)
+pub fn Window.screenshot_region_png_into(
+    sh: ui.Window,
+    crop: ui.PixelCrop,
+    annots: [ui.engine.ClipRect],
+    mut dst: [u8],
+) -> u64 needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 { 0u64 } else {
+        ui.WindowHost.screenshot_region_png(
+            sh.core.host_handle(), crop.x, crop.y, crop.w, crop.h, annots, mut dst,
+        )
+    }
+}
+
 /// Queries the backing target's physical pixel dimensions `(w, h)` with zero allocations
 /// (`PixelSize { w: 0, h: 0 }` when closed or headless without a GPU).
 @budget(max_heap_allocs: 0)

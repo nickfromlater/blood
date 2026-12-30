@@ -370,8 +370,13 @@ test "BloodViewController.m links against iphonesimulator SDK and passes BloodSu
             std.sys.write_text(sim_drv,
                 "#import <UIKit/UIKit.h>\n#include \"BloodApp.h\"\n#include \"ui_host_abi.h\"\nuint64_t blood_ios_open(const void *p, uint64_t n) { (void)p; (void)n; return 1; }\nbool blood_ios_close(uint64_t h) { (void)h; return true; }\nuint32_t blood_ios_event(uint64_t h, uint32_t k, uint32_t m, int32_t a, int32_t b, uint64_t now, bool r, const void *t, uint64_t tn) { (void)h; (void)k; (void)m; (void)a; (void)b; (void)now; (void)r; (void)t; (void)tn; return 0; }\nuint64_t blood_ios_snapshot(uint64_t h, void *out, uint64_t cap) { (void)h; (void)out; (void)cap; return 0; }\nuint64_t blood_last_trap_code(void) { return 0; }\nconst char *blood_last_trap_msg(void) { return \"\"; }\nint main(void) {\n    UiImeCursor cur = { 0 };\n    return blood_ui_set_ime_cursor(0, &cur, 1) == 0 ? 0 : 1;\n}\n"
             )?
-            let sim_built = run_proc([
-                "xcrun", "--sdk", "iphonesimulator", "clang", "-std=c23", "-fobjc-arc",
+            let cc_env = std.sys.Env.var("BLOOD_CC")
+            let sim_argv: Vec<str> = match cc_env {
+                .Some(cc) if cc.len > 0u64 => [cc.clone(), "-isysroot", std.text.trim(sdk.stdout).clone()]
+                _ => ["xcrun", "--sdk", "iphonesimulator", "clang"]
+            }
+            for a in [
+                "-std=c23", "-fobjc-arc",
                 "-Wall", "-Wextra", "-Werror", "-target", "arm64-apple-ios17.4-simulator",
                 "-I", inc.clone(), "-I", "pkg/ui", "-I", "pkg/ui/ios", "-I", "pkg/ui/mac",
                 sim_drv, "pkg/ui/ios/BloodViewController.m", "pkg/ui/mac/metal_mac.m",
@@ -379,7 +384,15 @@ test "BloodViewController.m links against iphonesimulator SDK and passes BloodSu
                 "-framework", "CoreText", "-framework", "CoreGraphics", "-framework", "ImageIO",
                 "-framework", "UniformTypeIdentifiers", "-framework", "CoreVideo", "-framework", "IOSurface",
                 "-o", sim_bin,
-            ])?
+            ] { sim_argv.push(a.clone()) }
+            if cc_env is .Some(_) {
+                let rt = run_proc(["xcrun", "--sdk", "iphonesimulator", "clang", "--print-resource-dir"])?
+                if rt.status is std.sys.Exit.Code { code: 0 } {
+                    let rdir = std.text.trim(rt.stdout).clone()
+                    if rdir.len > 0u64 { sim_argv.push("${rdir}/lib/darwin/libclang_rt.iossim.a") }
+                }
+            }
+            let sim_built = run_proc(sim_argv)?
             assert sim_built.status is std.sys.Exit.Code { code: 0 }
         }
 
@@ -720,6 +733,15 @@ uint64_t ui_metal_render_frame(UiMetal *m, const QuadInst *q, uint32_t nq, const
     (void)b; (void)nb; (void)s; (void)ns; (void)im; (void)nim; (void)c; (void)nc; (void)sb; (void)fl; return 1;
 }
 void ui_metal_trace_sync_tx(UiMetal *m, uint32_t k, bool f, uint64_t t) { (void)m; (void)k; (void)f; (void)t; }
+uint32_t ui_metal_upload_image(UiMetal *m, uint32_t id, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
+    (void)m; (void)id; (void)rgba; (void)len; (void)w; (void)h; return 0u;
+}
+void ui_metal_release_image(UiMetal *m, uint32_t id) { (void)m; (void)id; }
+uint64_t ui_metal_read_pixels(UiMetal *m, uint8_t *dst, uint64_t cap) { (void)m; (void)dst; (void)cap; return 0uLL; }
+uint64_t ui_metal_screenshot_png(UiMetal *m, uint8_t *dst, uint64_t cap) { (void)m; (void)dst; (void)cap; return 0uLL; }
+uint64_t ui_metal_screenshot_region_png(UiMetal *m, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const ClipRect *a, uint32_t an, uint8_t *dst, uint64_t cap) {
+    (void)m; (void)x; (void)y; (void)w; (void)h; (void)a; (void)an; (void)dst; (void)cap; return 0uLL;
+}
 
 #ifdef __IPHONE_OS_VERSION_MAX_ALLOWED
 #undef __IPHONE_OS_VERSION_MAX_ALLOWED
@@ -1849,12 +1871,18 @@ int main(void) {
 "#
         std.sys.write_text(host_m, test_m)?
 
-        let built = run_proc([
-            "xcrun", "clang", "-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+        let host_cc_env = std.sys.Env.var("BLOOD_CC")
+        let host_argv: Vec<str> = match host_cc_env {
+            .Some(cc) if cc.len > 0u64 => [cc.clone()]
+            _ => ["xcrun", "clang"]
+        }
+        for a in [
+            "-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
             "-I", inc, "-I", ".", "-I", "pkg/ui", "-I", "pkg/ui/ios", "-I", "pkg/ui/mac",
             host_m, "-framework", "Foundation", "-framework", "CoreGraphics", "-framework", "QuartzCore",
             "-o", host_bin.clone(),
-        ])?
+        ] { host_argv.push(a.clone()) }
+        let built = run_proc(host_argv)?
         assert built.status is std.sys.Exit.Code { code: 0 }
         let ran = run_proc([host_bin])?
         assert ran.status is std.sys.Exit.Code { code: 0 }

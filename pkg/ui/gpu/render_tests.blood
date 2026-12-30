@@ -310,5 +310,27 @@ test "Metal headless screenshot_png encodes in-memory PNG, hits cache on unchang
             }
         }
         assert diff
+
+        // Cropped dirty-rect PNG (80x48) + annotated overlay PNG encode cleanly in memory.
+        let no_annots: Vec<ui.engine.ClipRect> = []
+        let crop_png = sh.screenshot_region_png(ui.PixelCrop { x: 12u32, y: 12u32, w: 80u32, h: 48u32 }, no_annots.view_of())
+        assert_valid_png(crop_png.view_of(), 80u32, 48u32)
+        assert crop_png.len() < png2.len()
+
+        let annots: Vec<ui.engine.ClipRect> = [
+            ui.engine.ClipRect {
+                rect: std.simd.f32x4.from_array([12.0, 12.0, 80.0, 48.0]),
+                radii: std.simd.f32x4.from_array([0.96, 0.24, 0.24, 3.0]),
+            },
+        ]
+        let annot_png = sh.screenshot_region_png(ui.PixelCrop {}, annots.view_of())
+        assert_valid_png(annot_png.view_of(), px_sz.w, px_sz.h)
+        let annot_diff = annot_png.len() != png2.len()
+        if !annot_diff {
+            for i in 0u64..png2.len() {
+                if annot_png[i] != png2[i] { annot_diff = true; break }
+            }
+        }
+        assert annot_diff
     }
 }

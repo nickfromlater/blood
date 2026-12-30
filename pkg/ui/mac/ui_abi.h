@@ -138,6 +138,7 @@ void     ui_metal_trace_sync_tx(UiMetal *m, uint32_t reason_mask, bool flushed, 
 bool     ui_metal_save_png(UiMetal *m, const char *path);
 bool     ui_metal_screenshot(UiMetal *m, const char *path);
 uint64_t ui_metal_screenshot_png(UiMetal *m, uint8_t *dst, uint64_t dst_cap);
+uint64_t ui_metal_screenshot_region_png(UiMetal *m, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const ClipRect *annots, uint32_t annot_count, uint8_t *dst, uint64_t dst_cap);
 uint64_t ui_metal_read_pixels(UiMetal *m, uint8_t *dst, uint64_t dst_cap);
 void     ui_metal_destroy(UiMetal *m);
 

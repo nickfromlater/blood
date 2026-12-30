@@ -5658,6 +5658,15 @@ uint64_t blood_ui_screenshot_png(uint64_t host, uint8_t *dst, uint64_t dst_cap) 
     return 0uLL;
 }
 
+// 17c. blood_ui_screenshot_region_png
+uint64_t blood_ui_screenshot_region_png(
+    uint64_t host, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+    const ClipRect *annots, uint64_t annot_count, uint8_t *dst, uint64_t dst_cap
+) {
+    (void)host; (void)x; (void)y; (void)w; (void)h; (void)annots; (void)annot_count; (void)dst; (void)dst_cap;
+    return 0uLL;
+}
+
 // 18. blood_ui_read_pixels
 uint64_t blood_ui_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap) {
     BORROW_SHELL(s, host);

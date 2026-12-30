@@ -151,6 +151,40 @@ uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text_ptr, uint64_t
 
 uint64_t blood_ui_toggle_fullscreen(uint64_t h) { (void)h; return 0; }
 
+uint64_t blood_ui_image(uint64_t h, uint64_t id, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h_px) {
+    BloodSurface *s = surface(h);
+    if (!s || !s.renderer || id > UINT32_MAX || w > UINT32_MAX || h_px > UINT32_MAX) return 0uLL;
+    return (uint64_t)ui_metal_upload_image(s.renderer, (uint32_t)id, rgba, rgba_len, (uint32_t)w, (uint32_t)h_px);
+}
+
+uint64_t blood_ui_image_release(uint64_t h, uint64_t id) {
+    BloodSurface *s = surface(h);
+    if (!s || !s.renderer || id == 0uLL || id > UINT32_MAX) return 0uLL;
+    ui_metal_release_image(s.renderer, (uint32_t)id);
+    return 1uLL;
+}
+
+uint64_t blood_ui_read_pixels(uint64_t h, uint8_t *dst, uint64_t dst_cap) {
+    BloodSurface *s = surface(h);
+    if (!s || !s.renderer) return 0uLL;
+    return ui_metal_read_pixels(s.renderer, dst, dst_cap);
+}
+
+uint64_t blood_ui_screenshot_png(uint64_t h, uint8_t *dst, uint64_t dst_cap) {
+    BloodSurface *s = surface(h);
+    if (!s || !s.renderer) return 0uLL;
+    return ui_metal_screenshot_png(s.renderer, dst, dst_cap);
+}
+
+uint64_t blood_ui_screenshot_region_png(
+    uint64_t h, uint32_t x, uint32_t y, uint32_t w, uint32_t h_px,
+    const ClipRect *annots, uint64_t annot_count, uint8_t *dst, uint64_t dst_cap
+) {
+    BloodSurface *s = surface(h);
+    if (!s || !s.renderer || annot_count > UINT32_MAX) return 0uLL;
+    return ui_metal_screenshot_region_png(s.renderer, x, y, w, h_px, annots, (uint32_t)annot_count, dst, dst_cap);
+}
+
 uint64_t blood_ui_present_frame(uint64_t h, const QuadInst *q, uint64_t nq, const TriInst *tri, uint64_t nt,
     const IconRun *icons, uint64_t ni, const TextRun *runs, uint64_t nr, const uint8_t *bytes, uint64_t nb,
     const StrokeInst *lines, uint64_t nl, const ImageInst *images, uint64_t nm, const ClipRect *clips, uint64_t nc,

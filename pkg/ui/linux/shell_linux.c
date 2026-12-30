@@ -2549,6 +2549,14 @@ uint64_t blood_ui_screenshot_png(uint64_t host, uint8_t *dst, uint64_t dst_cap) 
     errno = ENOSYS;
     return 0uLL;
 }
+uint64_t blood_ui_screenshot_region_png(
+    uint64_t host, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+    const ClipRect *annots, uint64_t annot_count, uint8_t *dst, uint64_t dst_cap
+) {
+    (void)host; (void)x; (void)y; (void)w; (void)h; (void)annots; (void)annot_count; (void)dst; (void)dst_cap;
+    errno = ENOSYS;
+    return 0uLL;
+}
 uint64_t blood_ui_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap) {
     return blood_linux_read_pixels(host, dst, dst_cap);
 }
@@ -2978,6 +2986,14 @@ uint64_t blood_ui_screenshot(uint64_t host, const uint8_t *path, uint64_t path_l
 }
 uint64_t blood_ui_screenshot_png(uint64_t host, uint8_t *dst, uint64_t dst_cap) {
     (void)host; (void)dst; (void)dst_cap;
+    errno = ENOSYS;
+    return 0uLL;
+}
+uint64_t blood_ui_screenshot_region_png(
+    uint64_t host, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+    const ClipRect *annots, uint64_t annot_count, uint8_t *dst, uint64_t dst_cap
+) {
+    (void)host; (void)x; (void)y; (void)w; (void)h; (void)annots; (void)annot_count; (void)dst; (void)dst_cap;
     errno = ENOSYS;
     return 0uLL;
 }

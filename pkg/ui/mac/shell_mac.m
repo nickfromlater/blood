@@ -4759,6 +4759,20 @@ uint64_t blood_ui_screenshot_png(uint64_t host, uint8_t *dst, uint64_t dst_cap) 
     return n;
 }
 
+uint64_t blood_ui_screenshot_region_png(
+    uint64_t host, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+    const ClipRect *annots, uint64_t annot_count,
+    uint8_t *dst, uint64_t dst_cap
+) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal || annot_count > UINT32_MAX) return 0uLL;
+    uint64_t n = 0uLL;
+    @autoreleasepool {
+        n = ui_metal_screenshot_region_png(s->metal, x, y, w, h, annots, (uint32_t)annot_count, dst, dst_cap);
+    }
+    return n;
+}
+
 uint64_t blood_ui_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap) {
     BORROW_SHELL(s, host);
     if (!s || !s->metal) return 0uLL;

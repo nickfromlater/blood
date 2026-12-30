@@ -1,0 +1,174 @@
+/// Unit & live Metal GPU tests for `ui.agent`:
+/// - `BMDL v1` + `BMTI v1` binary Metal display-list codec & live TCP `MirrorServer`
+/// - Dirty-rect cropped PNG & annotated defect-overlay PNG
+/// - Exhaustive visual model checker (`verify_visual`) on clean vs defective scenes
+namespace ui.agent_tests
+
+@derive(Copy, Eq)
+priv enum DemoMsg {
+    Toggle,
+    Inc,
+}
+
+@derive(Copy, Eq)
+priv struct DemoState {
+    count: u64 = 0u64
+    active: bool = false
+    light: bool = false
+    inject_defect: bool = false
+}
+
+priv fn demo_draw(s: DemoState, mut v: ui.View<DemoMsg>) {
+    let tok = if s.light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let pal = if s.light { ui.Theme.light() } else { ui.Theme.dark() }
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg), pad: ui.Insets.all(20.0) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(pal.text) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(pal.text) })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+        v.text("title", "Agent Surface Demo (#${s.count})", title_st)
+        ui.kit.card_toned(mut v, "card", .Elevated, tok) { mut v =>
+            ui.kit.switch(mut v, "sw", "Enable mode", s.active, .Toggle, tok)
+            ui.kit.button(
+                mut v,
+                "inc",
+                "Increment counter",
+                ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 8.0, fill: false },
+                tok,
+                .Inc,
+            )
+            if s.inject_defect && s.active {
+                let bad_ink = ui.Color { r: 0.14, g: 0.15, b: 0.18, a: 1.0 }
+                let bad_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(bad_ink) })
+                v.text("bad_lbl", "Hidden low contrast regression", bad_st)
+            } else {
+                v.text("ok_lbl", "State ok: active=${s.active}", body_st)
+            }
+        }
+    }
+}
+
+priv fn demo_on(mut s: DemoState, move msg: DemoMsg, move cmds: ui.Cmds<DemoMsg>) -> ui.Cmds<DemoMsg> {
+    match msg {
+        .Toggle => s.active = !s.active,
+        .Inc => if s.count < 2u64 { s.count += 1u64 },
+    }
+    move cmds
+}
+
+priv fn demo_prepare(s: DemoState, light: bool) -> DemoState {
+    DemoState { light, ..s }
+}
+
+priv fn demo_key(s: DemoState) -> str {
+    "${s.count}:${s.active}:${s.light}"
+}
+
+test "BMDL v1 frame encoding and BMTI v1 touch TCP round-trip over MirrorServer" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.Host, ui.WindowHost } {
+        let surf = ui.agent.Surface.open<DemoState, DemoMsg>(
+            DemoState {},
+            ui.agent.SurfaceConfig { width_pt: 393.0, height_pt: 420.0, scale: .Scale1x },
+        )
+        defer surf.close()
+        let _ = surf.render_settled(12u64, demo_draw, demo_on)
+        let pkt = surf.encode_bmdl()
+        // 4-byte len prefix + 64-byte header + GPU arrays
+        assert pkt.len() > 200u64
+        assert pkt[4] == 0x42u8 && pkt[5] == 0x4Du8 && pkt[6] == 0x44u8 && pkt[7] == 0x4Cu8
+
+        // Live loopback TCP MirrorServer -> client frame delivery + reverse BMTI touch
+        let .Ok(srv) = (try ui.agent.MirrorServer.bind(0u16, true)) else { assert false; return }
+        defer srv.close()
+        let .Ok(cli) = (try std.sys.Net.connect(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7F00_0001u32), srv.port),
+            .None,
+        )) else { assert false; return }
+        defer std.sys.Net.close_quiet(move cli)
+
+        let delivered = srv.broadcast(pkt.clone())
+        assert delivered == 1u64 && srv.peer_count() == 1u64
+
+        // Client reads full BMDL packet
+        let rx = std.bytes.Bytes.new()
+        while rx.len() < pkt.len() {
+            let .Ok(n) = (try std.sys.Net.recv_upto(cli, mut rx, 65536u64)) else { assert false; return }
+            assert n > 0u64
+        }
+        assert rx.len() == pkt.len()
+        for i in 0u64..16u64 {
+            assert rx.view_of()[i] == pkt[i]
+        }
+
+        // Client sends BMTI TouchDown + TouchUp back to MirrorServer
+        let down_pkt = ui.agent.encode_bmti_packet(.TouchDown { x: 120.5, y: 240.25, client_ts_ns: 99u64 })
+        let up_pkt = ui.agent.encode_bmti_packet(.TouchUp { x: 120.5, y: 240.25, client_ts_ns: 100u64 })
+        assert (try std.sys.Net.send(cli, down_pkt.view_of())) is .Ok(_)
+        assert (try std.sys.Net.send(cli, up_pkt.view_of())) is .Ok(_)
+
+        let got_events = Vec.new<ui.agent.MirrorInput>()
+        for _ in 0u64..50u64 {
+            let batch = srv.poll_inputs()
+            for ev in batch { got_events.push(ev) }
+            if got_events.len() >= 2u64 { break }
+        }
+        assert got_events.len() == 2u64
+        assert got_events[0] == ui.agent.MirrorInput.TouchDown { x: 120.5, y: 240.25, client_ts_ns: 99u64 }
+        assert got_events[1] == ui.agent.MirrorInput.TouchUp { x: 120.5, y: 240.25, client_ts_ns: 100u64 }
+    }
+}
+
+test "AgentSurface computes dirty bounding box for cropped PNG and verify_visual proves clean vs defective UI" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.Host, ui.WindowHost } {
+        let surf = ui.agent.Surface.open<DemoState, DemoMsg>(
+            DemoState {},
+            ui.agent.SurfaceConfig { width_pt: 420.0, height_pt: 320.0, scale: .Scale1x },
+        )
+        defer surf.close()
+        let _ = surf.render_settled(12u64, demo_draw, demo_on)
+        let _ = surf.refresh_pixels(true)
+        let (full_len, _, _) = surf.capture_png()
+        assert full_len > 500u64
+
+        // Click "Increment counter" -> only text changes -> dirty crop PNG must be much smaller than full frame!
+        let ws = surf.widgets()
+        let clicked = false
+        for w in ws {
+            if w.clickable && ui.agent.contains_ci(w.text, "Increment") {
+                let _ = surf.click_xy(w.center_x.to_f32(), w.center_y.to_f32(), demo_draw, demo_on)
+                clicked = true
+                break
+            }
+        }
+        assert clicked && surf.state.count == 1u64
+        assert surf.last_diff.changed_pixels > 0u64 && surf.last_diff.crop_w > 0u32 && surf.last_diff.crop_h > 0u32
+        let (dirty_png, _) = surf.capture_dirty_png()
+        assert dirty_png.len() > 64u64 && dirty_png.len() < full_len
+
+        // Exhaustive visual model checker: clean app MUST pass across both themes and all reachable states!
+        let clean_cfg = ui.agent.VerifyConfig {
+            devices: [
+                ui.agent.DeviceSpec { name: "phone_dark", width_pt: 393.0, height_pt: 420.0, light: false, scale_1x: true },
+                ui.agent.DeviceSpec { name: "phone_light", width_pt: 393.0, height_pt: 420.0, light: true, scale_1x: true },
+            ],
+            max_states_per_device: 8u64,
+            max_depth: 2u64,
+        }
+        let clean = ui.agent.verify_visual(DemoState {}, clean_cfg, demo_prepare, |s| s.light, demo_key, demo_draw, demo_on)
+        assert clean.passed && clean.states_explored >= 6u64 && clean.edges_traversed >= 6u64 && clean.total_findings == 0u64
+
+        // Defective app (regression ONLY appears AFTER clicking "Enable mode"!): model checker MUST find it via BFS!
+        let bad_cfg = ui.agent.VerifyConfig {
+            devices: [
+                ui.agent.DeviceSpec { name: "phone_dark", width_pt: 393.0, height_pt: 420.0, light: false, scale_1x: true },
+            ],
+            max_states_per_device: 8u64,
+            max_depth: 2u64,
+        }
+        let bad = ui.agent.verify_visual(DemoState { inject_defect: true }, bad_cfg, demo_prepare, |s| s.light, demo_key, demo_draw, demo_on)
+        assert !bad.passed && bad.total_findings > 0u64
+        let .Some(fail_trace) = bad.first_failure else { assert false; return }
+        assert fail_trace.click_path.len() >= 1u64
+    }
+}

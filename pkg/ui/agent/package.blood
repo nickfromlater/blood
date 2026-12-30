@@ -1,0 +1,11 @@
+/// Agentic headless Metal surface, live BMDL v1 remote Metal display-list mirror (macOS -> iOS),
+/// dirty-rect/annotated PNG capture, and exhaustive visual model checker (`ui.agent`).
+Package {
+    name: "ui.agent"
+    caps: [.Clock, .Fs, .Net]
+    test_caps: [.Clock, .Fs, .Net, .Stdio]
+    deps: [
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.tokens" },
+    ]
+}

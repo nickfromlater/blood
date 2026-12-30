@@ -1,0 +1,283 @@
+/// Exhaustive Visual Model Checker (`ui.agent.verify_visual`):
+/// Crawls reachable UI states, spring animation midpoints, and multi-device / multi-theme matrices
+/// on real Apple Silicon Metal GPU, auditing all 18 geometric layout rules, GPU-pixel WCAG 2.1
+/// contrast, and hover layout invariance — refusing perjury on every rendered frame.
+namespace ui.agent
+
+@derive(std.Json)
+pub struct DeviceSpec {
+    pub name: str
+    pub width_pt: f32
+    pub height_pt: f32
+    pub light: bool = false
+    pub scale_1x: bool = true
+    pub ui_scale_milli: u64 = 1000u64
+}
+
+@derive(std.Json)
+pub struct FailureTrace {
+    pub device: str
+    pub theme: str
+    pub phase: str
+    pub state_key: str
+    pub click_path: Vec<str>
+    pub findings_count: u64
+    pub findings: Vec<AuditFinding>
+    pub annotated_png_path: str
+}
+
+@derive(std.Json)
+pub struct VisualProofReceipt {
+    pub passed: bool
+    pub devices_checked: u64
+    pub states_explored: u64
+    pub edges_traversed: u64
+    pub frames_rendered: u64
+    pub mid_animation_audits: u64
+    pub hover_checks: u64
+    pub total_findings: u64
+    pub elapsed_ms: f64
+    pub ms_per_audited_frame: f64
+    pub first_failure: Option<FailureTrace>
+}
+
+pub struct VerifyConfig {
+    pub devices: Vec<DeviceSpec>
+    pub max_states_per_device: u64 = 12u64
+    pub max_depth: u64 = 3u64
+    pub check_mid_animation: bool = true
+    pub check_hover_invariance: bool = true
+    pub failure_png_path: str = ""
+}
+
+priv struct QueueItem<S> {
+    state: S
+    depth: u64
+    path: Vec<str>
+}
+
+priv fn convert_findings(raw: [ui.LayoutFinding]) -> Vec<AuditFinding> {
+    let out = Vec.with_capacity<AuditFinding>(raw.len)
+    for f in raw {
+        out.push(AuditFinding {
+            rule: f.rule.slug(),
+            node: f.node,
+            detail: f.detail.clone(),
+            measured: f.measured.to_f64(),
+            limit: f.limit.to_f64(),
+            rect: RectReport { x: f.rect.x.to_f64(), y: f.rect.y.to_f64(), w: f.rect.w.to_f64(), h: f.rect.h.to_f64() },
+        })
+    }
+    out
+}
+
+priv fn has_seen(seen: [str], key: str) -> bool {
+    for k in seen {
+        if k == key { return true }
+    }
+    false
+}
+
+priv fn default_device_matrix() -> Vec<DeviceSpec> {
+    [
+        DeviceSpec { name: "studio_dark", width_pt: 680.0, height_pt: 684.0, light: false, scale_1x: true },
+        DeviceSpec { name: "studio_light", width_pt: 680.0, height_pt: 684.0, light: true, scale_1x: true },
+        DeviceSpec { name: "desktop_dark", width_pt: 960.0, height_pt: 720.0, light: false, scale_1x: true },
+        DeviceSpec { name: "desktop_light", width_pt: 960.0, height_pt: 720.0, light: true, scale_1x: true },
+    ]
+}
+
+pub fn VerifyConfig.standard() -> VerifyConfig {
+    VerifyConfig { devices: default_device_matrix() }
+}
+
+/// Exhaustively crawls reachable UI states across `config.devices` on real headless Metal GPU.
+/// `prepare_device` adjusts `S` if the app stores theme inside `S` (or returns `S` unchanged).
+/// `is_light` reports whether `S` currently renders in light theme (keeping WCAG theme synced even if a click toggles theme).
+/// `state_key` produces a deduplication fingerprint for BFS state-space exploration.
+pub fn verify_visual<S: std.Copy + std.Storable, Msg: std.Clone + std.Storable>(
+    initial: S,
+    config: VerifyConfig,
+    prepare_device: |S, bool| -> S,
+    is_light: |S| -> bool,
+    state_key: |S| -> str,
+    draw: |S, mut ui.View<Msg>| -> () from { draw },
+    on: |mut S, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { on },
+) -> VisualProofReceipt needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+    let t_start = std.sys.Clock.now()
+    let total_states = 0u64
+    let total_edges = 0u64
+    let total_frames = 0u64
+    let total_mid_audits = 0u64
+    let total_hover = 0u64
+    let total_findings = 0u64
+    let first_failure: Option<FailureTrace> = .None
+
+    for dev in config.devices {
+        let tok = if dev.light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+        let bscale = if dev.scale_1x { ui.BackingScale.Scale1x } else { ui.BackingScale.Retina2x }
+        let seed_state = prepare_device(initial, dev.light)
+        let surf = Surface.open<S, Msg>(
+            seed_state,
+            SurfaceConfig {
+                width_pt: dev.width_pt,
+                height_pt: dev.height_pt,
+                theme: tok,
+                scale: bscale,
+                ui_scale_milli: dev.ui_scale_milli,
+            },
+        )
+        defer surf.close()
+
+        let seen: Vec<str> = []
+        let queue: Vec<QueueItem<S>> = []
+        let init_key = state_key(seed_state)
+        seen.push(init_key)
+        queue.push(QueueItem<S> { state: seed_state, depth: 0u64, path: [] })
+
+        let head = 0u64
+        while head < queue.len() && seen.len() <= config.max_states_per_device {
+            let item_state = queue[head].state
+            let item_depth = queue[head].depth
+            let item_path = queue[head].path.clone()
+            head += 1u64
+            total_states += 1u64
+
+            surf.state = item_state
+            surf.set_theme(is_light(item_state))
+            let _ = surf.render_settled(36u64, draw, on)
+            total_frames += 1u64
+
+            let (settled_raw, _, _, _) = surf.audit_raw()
+            if !settled_raw.is_empty() {
+                total_findings += settled_raw.len()
+                if first_failure is .None {
+                    let saved = ""
+                    if config.failure_png_path.len > 0u64 {
+                        let (png, _) = surf.capture_annotated_png(settled_raw.view_of())
+                        if png.len() > 0u64 {
+                            if (try std.sys.Fs.write(config.failure_png_path, png)) is .Ok(_) {
+                                saved = config.failure_png_path.clone()
+                            }
+                        }
+                    }
+                    first_failure = .Some(FailureTrace {
+                        device: dev.name.clone(),
+                        theme: if dev.light { "light" } else { "dark" },
+                        phase: "settled",
+                        state_key: state_key(item_state),
+                        click_path: item_path.clone(),
+                        findings_count: settled_raw.len(),
+                        findings: convert_findings(settled_raw.view_of()),
+                        annotated_png_path: saved,
+                    })
+                }
+            }
+
+            let ws = surf.widgets()
+            // Hover-shift invariance probe on first clickable control at this state
+            if config.check_hover_invariance {
+                for w in ws {
+                    if w.clickable {
+                        let shifts = surf.check_hover_invariance(w.center_x.to_f32(), w.center_y.to_f32(), draw, on)
+                        total_hover += 1u64
+                        total_frames += 1u64
+                        if !shifts.is_empty() {
+                            total_findings += shifts.len()
+                            if first_failure is .None {
+                                first_failure = .Some(FailureTrace {
+                                    device: dev.name.clone(),
+                                    theme: if dev.light { "light" } else { "dark" },
+                                    phase: "hover",
+                                    state_key: state_key(item_state),
+                                    click_path: item_path.clone(),
+                                    findings_count: shifts.len(),
+                                    findings: convert_findings(shifts.view_of()),
+                                    annotated_png_path: "",
+                                })
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+
+            if item_depth >= config.max_depth { continue }
+
+            // Explore every clickable control from this state
+            for w in ws {
+                if !w.clickable { continue }
+                if seen.len() >= config.max_states_per_device { break }
+
+                surf.state = item_state
+                let _ = surf.render_settled(12u64, draw, on)
+                let cx = w.center_x.to_f32()
+                let cy = w.center_y.to_f32()
+                surf.scene.input_with(mut surf.state, .Move { x: cx, y: cy }, draw, on)
+                surf.scene.input_with(mut surf.state, .Down { x: cx, y: cy }, draw, on)
+                surf.scene.input_with(mut surf.state, .Up { x: cx, y: cy }, draw, on)
+                total_edges += 1u64
+
+                // Audit mid-animation spring frame (frame 4 = ~67ms into spring!)
+                if config.check_mid_animation {
+                    surf.set_theme(is_light(surf.state))
+                    let _ = surf.step_frames(4u64, draw, on)
+                    total_frames += 1u64
+                    total_mid_audits += 1u64
+                    let (mid_raw, _, _, _) = surf.audit_raw()
+                    if !mid_raw.is_empty() {
+                        total_findings += mid_raw.len()
+                        if first_failure is .None {
+                            let next_path = item_path.clone()
+                            next_path.push(w.text.clone())
+                            let saved = ""
+                            if config.failure_png_path.len > 0u64 {
+                                let (png, _) = surf.capture_annotated_png(mid_raw.view_of())
+                                if png.len() > 0u64 {
+                                    if (try std.sys.Fs.write(config.failure_png_path, png)) is .Ok(_) {
+                                        saved = config.failure_png_path.clone()
+                                    }
+                                }
+                            }
+                            first_failure = .Some(FailureTrace {
+                                device: dev.name.clone(),
+                                theme: if dev.light { "light" } else { "dark" },
+                                phase: "mid_animation_67ms",
+                                state_key: state_key(surf.state),
+                                click_path: next_path,
+                                findings_count: mid_raw.len(),
+                                findings: convert_findings(mid_raw.view_of()),
+                                annotated_png_path: saved,
+                            })
+                        }
+                    }
+                }
+
+                let next_state = surf.state
+                let next_key = state_key(next_state)
+                if !has_seen(seen.view_of(), next_key) {
+                    seen.push(next_key)
+                    let next_path = item_path.clone()
+                    next_path.push(w.text.clone())
+                    queue.push(QueueItem<S> { state: next_state, depth: item_depth + 1u64, path: next_path })
+                }
+            }
+        }
+    }
+
+    let elapsed_ms = (std.sys.Clock.now() - t_start).to_f64() / 1_000_000.0
+    let ms_per = if total_frames > 0u64 { elapsed_ms / total_frames.to_f64() } else { 0.0 }
+    VisualProofReceipt {
+        passed: total_findings == 0u64,
+        devices_checked: config.devices.len(),
+        states_explored: total_states,
+        edges_traversed: total_edges,
+        frames_rendered: total_frames,
+        mid_animation_audits: total_mid_audits,
+        hover_checks: total_hover,
+        total_findings,
+        elapsed_ms,
+        ms_per_audited_frame: ms_per,
+        first_failure,
+    }
+}

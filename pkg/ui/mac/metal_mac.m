@@ -547,6 +547,9 @@ struct UiMetal {
     size_t                     png_readback_cap;
     CFMutableDataRef           png_cache;
     uint64_t                   png_cache_gen;
+    CFMutableDataRef           png_region_cache;
+    uint64_t                   png_region_gen;
+    uint64_t                   png_region_key;
     CGColorSpaceRef            png_srgb_space;
     bool                       capturing_offscreen;
     UiLastFrame                last_frame;
@@ -710,6 +713,7 @@ struct UiMetal {
 static inline void invalidate_offscreen_content(UiMetal *m) {
     atomic_store(&m->offscreen_fresh, false);
     m->png_cache_gen = 0uLL;
+    m->png_region_gen = 0uLL;
 }
 
 static inline uint64_t now_ns(const UiMetal *m) {
@@ -7633,6 +7637,7 @@ uint64_t ui_metal_render_frame(
 
         if (!use_offscreen) {
             m->png_cache_gen = 0uLL;
+            m->png_region_gen = 0uLL;
             release_windowed_offscreen(m, false);
             if (sync_transaction) {
                 [cb commit];
@@ -7982,6 +7987,200 @@ uint64_t ui_metal_screenshot_png(UiMetal *m, uint8_t *dst, uint64_t dst_cap) {
     return len;
 }
 
+static uint64_t fnv1a_u32(uint64_t h, uint32_t v) {
+    h ^= (uint64_t)v;
+    return h * 1099511628211uLL;
+}
+
+static uint64_t region_cache_key(uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh, const ClipRect *annots, uint32_t annot_count) {
+    uint64_t h = 14695981039346656037uLL;
+    h = fnv1a_u32(h, rx);
+    h = fnv1a_u32(h, ry);
+    h = fnv1a_u32(h, rw);
+    h = fnv1a_u32(h, rh);
+    h = fnv1a_u32(h, annot_count);
+    for (uint32_t i = 0u; i < annot_count; i++) {
+        uint32_t words[8];
+        memcpy(words, &annots[i], sizeof(words));
+        for (uint32_t j = 0u; j < 8u; j++) h = fnv1a_u32(h, words[j]);
+    }
+    return h;
+}
+
+static void draw_annot_boxes_rgba(
+    uint8_t *rgba, uint32_t rw, uint32_t rh, uint32_t rx, uint32_t ry,
+    const ClipRect *annots, uint32_t annot_count
+) {
+    if (!rgba || !annots || annot_count == 0u || rw == 0u || rh == 0u) return;
+    size_t bpr = (size_t)rw * 4u;
+    for (uint32_t k = 0u; k < annot_count; k++) {
+        float fx = annots[k].rect[0] - (float)rx;
+        float fy = annots[k].rect[1] - (float)ry;
+        float fw = annots[k].rect[2];
+        float fh = annots[k].rect[3];
+        if (!isfinite(fx) || !isfinite(fy) || !isfinite(fw) || !isfinite(fh) || fw <= 0.0f || fh <= 0.0f) continue;
+
+        float cr = annots[k].radii[0];
+        float cg = annots[k].radii[1];
+        float cb = annots[k].radii[2];
+        float thf = annots[k].radii[3];
+        if (!isfinite(cr) || !isfinite(cg) || !isfinite(cb) || (cr <= 0.0f && cg <= 0.0f && cb <= 0.0f)) {
+            cr = 0.96f; cg = 0.24f; cb = 0.24f;
+        }
+        if (cr < 0.0f) cr = 0.0f; else if (cr > 1.0f) cr = 1.0f;
+        if (cg < 0.0f) cg = 0.0f; else if (cg > 1.0f) cg = 1.0f;
+        if (cb < 0.0f) cb = 0.0f; else if (cb > 1.0f) cb = 1.0f;
+        uint8_t r8 = (uint8_t)(cr * 255.0f + 0.5f);
+        uint8_t g8 = (uint8_t)(cg * 255.0f + 0.5f);
+        uint8_t b8 = (uint8_t)(cb * 255.0f + 0.5f);
+        int32_t thick = (isfinite(thf) && thf >= 1.0f) ? (int32_t)(thf + 0.5f) : 3;
+        if (thick > 8) thick = 8;
+
+        int32_t bx0 = (int32_t)floorf(fx) - thick;
+        int32_t by0 = (int32_t)floorf(fy) - thick;
+        int32_t bx1 = (int32_t)ceilf(fx + fw) + thick;
+        int32_t by1 = (int32_t)ceilf(fy + fh) + thick;
+        int32_t ix0 = bx0 < 0 ? 0 : bx0;
+        int32_t iy0 = by0 < 0 ? 0 : by0;
+        int32_t ix1 = bx1 > (int32_t)rw ? (int32_t)rw : bx1;
+        int32_t iy1 = by1 > (int32_t)rh ? (int32_t)rh : by1;
+        if (ix0 >= ix1 || iy0 >= iy1) continue;
+
+        for (int32_t py = iy0; py < iy1; py++) {
+            uint8_t *row = rgba + (size_t)py * bpr;
+            bool y_edge = (py < by0 + thick) || (py >= by1 - thick);
+            for (int32_t px = ix0; px < ix1; px++) {
+                bool x_edge = (px < bx0 + thick) || (px >= bx1 - thick);
+                uint8_t *p = row + (size_t)px * 4u;
+                if (x_edge || y_edge) {
+                    p[0] = r8; p[1] = g8; p[2] = b8; p[3] = 255u;
+                } else {
+                    // Subtle 16% highlight tint over offending region so text stays readable.
+                    p[0] = (uint8_t)((uint32_t)p[0] * 214u / 255u + (uint32_t)r8 * 41u / 255u);
+                    p[1] = (uint8_t)((uint32_t)p[1] * 214u / 255u + (uint32_t)g8 * 41u / 255u);
+                    p[2] = (uint8_t)((uint32_t)p[2] * 214u / 255u + (uint32_t)b8 * 41u / 255u);
+                    p[3] = 255u;
+                }
+            }
+        }
+    }
+}
+
+uint64_t ui_metal_screenshot_region_png(
+    UiMetal *m, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+    const ClipRect *annots, uint32_t annot_count,
+    uint8_t *dst, uint64_t dst_cap
+) {
+    if (!m) return 0uLL;
+    if (annot_count > 0u && !annots) return 0uLL;
+    if ((w == 0u || h == 0u) && annot_count == 0u) {
+        return ui_metal_screenshot_png(m, dst, dst_cap);
+    }
+    if (!ensure_offscreen_rendered(m) || !m->offscreen_tex) {
+        release_windowed_offscreen(m, false);
+        return 0uLL;
+    }
+    uint32_t tex_w = (uint32_t)m->offscreen_tex.width;
+    uint32_t tex_h = (uint32_t)m->offscreen_tex.height;
+    if (tex_w == 0u || tex_h == 0u) {
+        release_windowed_offscreen(m, true);
+        return 0uLL;
+    }
+    uint32_t rx = (w == 0u || h == 0u) ? 0u : (x < tex_w ? x : tex_w - 1u);
+    uint32_t ry = (w == 0u || h == 0u) ? 0u : (y < tex_h ? y : tex_h - 1u);
+    uint32_t rw = (w == 0u || h == 0u) ? tex_w : (w > tex_w - rx ? tex_w - rx : w);
+    uint32_t rh = (w == 0u || h == 0u) ? tex_h : (h > tex_h - ry ? tex_h - ry : h);
+    if (rw == 0u || rh == 0u || (size_t)rw > SIZE_MAX / 4u) {
+        release_windowed_offscreen(m, true);
+        return 0uLL;
+    }
+    uint64_t key = region_cache_key(rx, ry, rw, rh, annots, annot_count);
+    CFDataRef png = NULL;
+    if (m->offscreen_gen != 0uLL && m->png_region_cache != NULL &&
+        m->png_region_gen == m->offscreen_gen && m->png_region_key == key) {
+        png = m->png_region_cache;
+    } else {
+        @autoreleasepool {
+            size_t bpr = (size_t)rw * 4u;
+            if ((size_t)rh > SIZE_MAX / bpr) {
+                release_windowed_offscreen(m, true);
+                return 0uLL;
+            }
+            size_t total = bpr * (size_t)rh;
+            if (m->png_readback_cap < total) {
+                uint8_t *nb = (uint8_t *)realloc(m->png_readback_buf, total);
+                if (!nb) {
+                    release_windowed_offscreen(m, true);
+                    return 0uLL;
+                }
+                m->png_readback_buf = nb;
+                m->png_readback_cap = total;
+            }
+            uint8_t *px = m->png_readback_buf;
+            [m->offscreen_tex getBytes:px bytesPerRow:bpr fromRegion:MTLRegionMake2D(rx, ry, rw, rh) mipmapLevel:0];
+            swizzle_bgra_to_rgba_in_place(px, total);
+            if (annot_count > 0u) {
+                draw_annot_boxes_rgba(px, rw, rh, rx, ry, annots, annot_count);
+            }
+            if (!m->png_srgb_space) {
+                m->png_srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            }
+            CGColorSpaceRef cs = m->png_srgb_space;
+            CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, px, total, NULL);
+            CGImageRef img = (cs && prov) ? CGImageCreate(
+                rw, rh, 8, 32, bpr, cs,
+                (CGBitmapInfo)(kCGBitmapByteOrder32Big | kCGImageAlphaLast),
+                prov, NULL, false, kCGRenderingIntentDefault
+            ) : NULL;
+            CFStringRef png_uti = CFSTR("public.png");
+            if (@available(macOS 11.0, *)) {
+                png_uti = (__bridge CFStringRef)UTTypePNG.identifier;
+            }
+            CFMutableDataRef data = CFDataCreateMutable(NULL, 0);
+            CGImageDestinationRef idst = data ? CGImageDestinationCreateWithData(data, png_uti, 1, NULL) : NULL;
+            bool ok = false;
+            if (idst && img) {
+                NSDictionary *props = flat_ui_frame(m) ? @{
+                    (__bridge NSString *)kCGImagePropertyPNGDictionary: @{
+                        (__bridge NSString *)kCGImagePropertyPNGCompressionFilter: @(IMAGEIO_PNG_FILTER_NONE)
+                    }
+                } : nil;
+                CGImageDestinationAddImage(idst, img, (__bridge CFDictionaryRef)props);
+                ok = CGImageDestinationFinalize(idst);
+            }
+            if (idst) CFRelease(idst);
+            if (img) CGImageRelease(img);
+            if (prov) CGDataProviderRelease(prov);
+            if (ok && data && CFDataGetLength(data) > 0) {
+                if (m->png_region_cache) CFRelease(m->png_region_cache);
+                m->png_region_cache = data;
+                m->png_region_gen = m->offscreen_gen;
+                m->png_region_key = key;
+                png = m->png_region_cache;
+            } else if (data) {
+                CFRelease(data);
+            }
+        }
+    }
+    release_windowed_offscreen(m, true);
+    if (!png) return 0uLL;
+    CFIndex clen = CFDataGetLength(png);
+    if (clen <= 0) return 0uLL;
+    uint64_t len = (uint64_t)clen;
+    if (dst && dst_cap >= len) {
+        const UInt8 *bytes = CFDataGetBytePtr(png);
+        if (!bytes) return 0uLL;
+        memcpy(dst, bytes, (size_t)len);
+        if (!m->headless && m->png_region_cache) {
+            CFRelease(m->png_region_cache);
+            m->png_region_cache = NULL;
+            m->png_region_gen = 0uLL;
+            m->png_region_key = 0uLL;
+        }
+    }
+    return len;
+}
+
 uint64_t ui_metal_read_pixels(UiMetal *m, uint8_t *dst, uint64_t dst_cap) {
     if (!m) return 0uLL;
     uint32_t def_w, def_h;
@@ -8125,6 +8324,12 @@ void ui_metal_destroy(UiMetal *m) {
         m->png_cache = NULL;
     }
     m->png_cache_gen = 0uLL;
+    if (m->png_region_cache) {
+        CFRelease(m->png_region_cache);
+        m->png_region_cache = NULL;
+    }
+    m->png_region_gen = 0uLL;
+    m->png_region_key = 0uLL;
     if (m->png_srgb_space) {
         CGColorSpaceRelease(m->png_srgb_space);
         m->png_srgb_space = NULL;
