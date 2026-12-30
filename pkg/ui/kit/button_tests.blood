@@ -255,7 +255,7 @@ test "badges across all six tones and kbd render with non-zero bounds in dark an
         let .Some(neutral_ix) = w.slab.shown.find(row.child("b_neutral")) else { assert false; return }
         let .Some(ok_ix) = w.slab.shown.find(row.child("b_ok")) else { assert false; return }
         assert w.slab.shown.style[neutral_ix].bg == .Some(ui.kit.kit_theme(th).border)
-        assert w.slab.shown.style[ok_ix].bg == .Some(ui.kit.kit_status_color(th, .Ok).with_alpha(0.14))
+        assert w.slab.shown.style[ok_ix].bg == .Some(ui.Color.over_srgb(ui.kit.kit_theme(th).surface, ui.kit.kit_status_color(th, .Ok), 0.14))
 
         let kbd_id = row.child("shortcut")
         let .Some(kbd_ix) = w.slab.shown.find(kbd_id) else { assert false; return }

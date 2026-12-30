@@ -5,8 +5,8 @@ namespace ui.kit
 @derive(Eq, Show, Copy)
 pub enum BadgeTone { Neutral, Accent, Ok, Warn, Danger, Link }
 
-priv fn tinted_badge(c: ui.Color) -> (ui.Color, ui.Color) {
-    (c.with_alpha(0.14), c)
+priv fn tinted_badge(surface: ui.Color, c: ui.Color) -> (ui.Color, ui.Color) {
+    (ui.Color.over_srgb(surface, c, 0.14), c)
 }
 
 priv fn badge_colors(theme: ui.tokens.Theme, tone: BadgeTone) -> (ui.Color, ui.Color) {
@@ -18,12 +18,12 @@ priv fn badge_colors(theme: ui.tokens.Theme, tone: BadgeTone) -> (ui.Color, ui.C
                 ui.tokens.Theme.Dark => 0xf87171u32
                 ui.tokens.Theme.Light => 0xb91c1cu32
             }
-            (t.accent.with_alpha(0.14), ui.Color.from_rgb(fg, 1.0))
+            (ui.Color.over_srgb(t.surface, t.accent, 0.14), ui.Color.from_rgb(fg, 1.0))
         }
-        BadgeTone.Ok => tinted_badge(kit_status_color(theme, .Ok))
-        BadgeTone.Warn => tinted_badge(kit_status_color(theme, .Warn))
-        BadgeTone.Danger => tinted_badge(kit_status_color(theme, .Danger))
-        BadgeTone.Link => tinted_badge(kit_status_color(theme, .Info))
+        BadgeTone.Ok => tinted_badge(t.surface, kit_status_color(theme, .Ok))
+        BadgeTone.Warn => tinted_badge(t.surface, kit_status_color(theme, .Warn))
+        BadgeTone.Danger => tinted_badge(t.surface, kit_status_color(theme, .Danger))
+        BadgeTone.Link => tinted_badge(t.surface, kit_status_color(theme, .Info))
     }
 }
 
