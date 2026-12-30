@@ -401,11 +401,11 @@ priv fn emit_entry_unit_key(is_lib: bool, emitter: compiler.UnitEmitterId, bytes
     compiler.unit_blob_key(domain, emitter, bytes_hex)
 }
 
-priv fn emit_library_metadata_mode(target_triple: str, target: compiler.LlvmTarget, blames: Vec<compiler.EntryBlame>, weak: bool, shared_objc: bool) -> str {
+priv fn emit_library_metadata_mode(target_triple: str, target: compiler.LlvmTarget, blames: Vec<compiler.EntryBlame>, weak: bool, shared_objc: bool, target_attrs: compiler.TargetCpuAttrs) -> str {
     if weak {
         compiler.unit_library_metadata_weak(target_triple, target, blames)
     } else {
-        compiler.unit_library_metadata(target_triple, target, blames, shared_objc)
+        compiler.unit_library_metadata(target_triple, target, blames, shared_objc, target_attrs)
     }
 }
 
@@ -422,7 +422,7 @@ priv fn emit_entry_unit_labeled(prog: blood.query.ClosedBundle, const_by_hash: M
             compiler.unit_shared_windows_library_metadata(prog.target, target, blames)
         } else {
             let shared_objc = prog.rt_mode is compiler.RtMode.Shared && inp.apple_objc
-            emit_library_metadata_mode(prog.target, target, blames, false, shared_objc)
+            emit_library_metadata_mode(prog.target, target, blames, false, shared_objc, emit_target_cpu_attrs(inp.cfg.cc))
         }
         let bytes_hex = emit_bytes_hex(ir)
         let key = emit_entry_unit_key(true, inp.cfg.emitter, bytes_hex)

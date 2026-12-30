@@ -780,7 +780,7 @@ pub fn prepare_std_archive_ir(
     }
     let labels = emit_program_label_map(prog)
     let blames = emit_entry_blames(prog, labels)?
-    let blame_ir = emit_library_metadata_mode(triple, target, blames, true, false)
+    let blame_ir = emit_library_metadata_mode(triple, target, blames, true, false, emit_target_cpu_attrs(cc))
     let w = if workers == 0u64 { 1u64 } else { workers }
     let (plan, inp, _, _) = emit_build_direct_input_prepared(
         move prog, orig_n, .Release, "", cc, "", emitter, w, .None, nominal_labels,

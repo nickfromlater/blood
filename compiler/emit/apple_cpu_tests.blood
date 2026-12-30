@@ -236,3 +236,54 @@ test "Apple arm64 device LTO bitcode lowers inlined AES, PMULL, SHA-1 and SHA-25
         }
     }
 }
+
+test "cc_inline_stack_probe_supported gates Apple Clang < 17 and upstream Clang < 18" {
+    let mac_triple = "arm64-apple-darwin"
+    let apple16 = CcIdentity {
+        version: "Apple clang version 16.0.0 (clang-1600.0.26.6)",
+        target: mac_triple.clone(),
+        flags: [],
+    }
+    let apple17 = CcIdentity {
+        version: "Apple clang version 17.0.0 (clang-1700.0.13.3)",
+        target: mac_triple.clone(),
+        flags: [],
+    }
+    let llvm17 = CcIdentity {
+        version: "Ubuntu clang version 17.0.6",
+        target: "aarch64-unknown-linux-gnu",
+        flags: [],
+    }
+    let llvm20 = CcIdentity {
+        version: "Homebrew clang version 20.1.8",
+        target: mac_triple.clone(),
+        flags: [],
+    }
+    let inproc = CcIdentity {
+        version: "Apple clang version 16.0.0",
+        target: mac_triple.clone(),
+        flags: [],
+        backend: CcBackend.LibLlvm,
+    }
+    assert !cc_inline_stack_probe_supported(apple16.clone())
+    assert cc_inline_stack_probe_supported(apple17.clone())
+    assert !cc_inline_stack_probe_supported(llvm17)
+    assert cc_inline_stack_probe_supported(llvm20)
+    assert cc_inline_stack_probe_supported(inproc)
+
+    let a16_attrs = emit_target_cpu_attrs(apple16)
+    let a17_attrs = emit_target_cpu_attrs(apple17)
+    assert !a16_attrs.inline_stack_probe
+    assert a17_attrs.inline_stack_probe
+    let ir16 = compiler.unit_attrs_for(.Tables, .Aarch64MacOs, a16_attrs)
+    let ir17 = compiler.unit_attrs_for(.Tables, .Aarch64MacOs, a17_attrs)
+    assert !ir16.contains("\"probe-stack\"")
+    assert ir17.contains("\"probe-stack\"=\"inline-asm\"")
+
+    // Digest round-trip (`emit_cc_digest_from_identity` -> `cc_identity_from_digest`) replaces
+    // `version` with a hex hash, so `inline_stack_probe` must survive the round-trip.
+    let a16_roundtrip = cc_identity_from_digest(emit_cc_digest_from_identity("/usr/bin/clang", apple16))
+    let a17_roundtrip = cc_identity_from_digest(emit_cc_digest_from_identity("/usr/bin/clang", apple17))
+    assert !emit_target_cpu_attrs(a16_roundtrip).inline_stack_probe
+    assert emit_target_cpu_attrs(a17_roundtrip).inline_stack_probe
+}

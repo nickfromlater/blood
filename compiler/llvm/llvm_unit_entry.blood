@@ -132,11 +132,11 @@ priv fn push_entry_test_done_helpers(mut out: str, target: LlvmTarget) {
 /// Libraries define diagnostic strings but neither a process entry nor runtime storage.
 /// A `--dylib` that binds Objective-C (`shared_objc`) has no runtime unit of its own, so this unit
 /// carries its `hidden` `blood_objc_try` guards and image info ([[push_objc_try_thunk]]).
-pub fn unit_library_metadata(target: str, llvm_target: LlvmTarget, blames: Vec<EntryBlame>, shared_objc: bool) -> str {
+pub fn unit_library_metadata(target: str, llvm_target: LlvmTarget, blames: Vec<EntryBlame>, shared_objc: bool, target_attrs: TargetCpuAttrs = TargetCpuAttrs {}) -> str {
     let out = unit_library_metadata_linkage(target, llvm_target, blames, "hidden")
     if shared_objc && target_is_darwin(llvm_target) {
         push_objc_try_thunk(mut out, llvm_target, true, RtMode.Shared)
-        out.push(unit_attrs_for(UnitUnwind.Foreign, llvm_target, TargetCpuAttrs {}))
+        out.push(unit_attrs_for(UnitUnwind.Foreign, llvm_target, target_attrs))
     }
     out
 }

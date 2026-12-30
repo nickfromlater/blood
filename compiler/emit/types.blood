@@ -18,6 +18,9 @@ pub struct CcIdentity {
     backend: CcBackend = CcBackend.Clang
     /// Whether the compiler's default configuration files were verified for caching.
     pub trust: CcTrust = CcTrust.Verified
+    /// Whether this driver supports AArch64 `"probe-stack"="inline-asm"` (captured before
+    /// [[cc_identity_from_digest]] replaces `version` with its hex digest).
+    pub inline_stack_probe: bool = true
 }
 
 /// How a build may use the host `.o` cache (`EmitConfig.host_cache`): `ReadOnly` reads and
@@ -569,6 +572,7 @@ pub fn cc_identity_from_digest(info: CcDigestInfo) -> CcIdentity {
         flags: info.flags.clone(),
         backend: info.backend,
         trust: info.trust,
+        inline_stack_probe: info.inline_stack_probe,
     }
 }
 

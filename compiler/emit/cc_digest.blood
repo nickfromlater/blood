@@ -15,6 +15,9 @@ pub struct CcDigestInfo {
     /// Optional stderr warning evaluated from the raw probed banner before `digest` hashes it.
     /// Excluded from `CcIdentity` and `digest` so cache keys stay unchanged.
     priv warning: Option<str> = Option.None
+    /// Whether this driver supports AArch64 `"probe-stack"="inline-asm"`, evaluated from the
+    /// raw probed banner before `digest` replaces `version`.
+    pub inline_stack_probe: bool = true
 }
 
 /// Evaluate [[blood.drive_core.clang_version_warning]] on a raw probed `CcIdentity` (before
@@ -30,7 +33,8 @@ priv fn emit_cc_identity_warning(cc: CcIdentity) -> Option<str> {
 
 priv fn emit_cc_digest_from_identity(cc_path: str, cc: CcIdentity) -> CcDigestInfo {
     let warning = emit_cc_identity_warning(cc)
-    CcDigestInfo { cc_path: cc_path.clone(), target: cc.target.clone(), flags: cc.flags.clone(), digest: cc_identity_digest(cc), backend: cc.backend, trust: cc.trust, warning }
+    let inline_stack_probe = cc_inline_stack_probe_supported(cc)
+    CcDigestInfo { cc_path: cc_path.clone(), target: cc.target.clone(), flags: cc.flags.clone(), digest: cc_identity_digest(cc), backend: cc.backend, trust: cc.trust, warning, inline_stack_probe }
 }
 
 /// Flush any driver banner warning captured on `info` to stderr and return its `CcIdentity`.

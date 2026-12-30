@@ -7,8 +7,9 @@ namespace blood.emit;
 /// an unresolved `"native"` already falls back to the target default in `emit_llvm_options_at`.
 pub fn emit_target_cpu_attrs(cc: CcIdentity) -> compiler.TargetCpuAttrs {
     let o = emit_llvm_options(cc)
-    if std.text.trim(o.triple) == "" { return compiler.TargetCpuAttrs {} }
-    compiler.TargetCpuAttrs { cpu: o.cpu, features: o.features }
+    let inline_stack_probe = cc_inline_stack_probe_supported(cc)
+    if std.text.trim(o.triple) == "" { return compiler.TargetCpuAttrs { inline_stack_probe } }
+    compiler.TargetCpuAttrs { cpu: o.cpu, features: o.features, inline_stack_probe }
 }
 
 /// The optimization level one planned shard compiles at. A plain Release plan asks `cc` for `-O3`

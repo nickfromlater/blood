@@ -70,6 +70,22 @@ pub fn cc_tls_gnu2_supported_version(version: str) -> bool {
     }
 }
 
+/// Whether a backend driver supports AArch64 `"probe-stack"="inline-asm"`.
+/// AArch64 inline stack probing arrived in LLVM 18 (Apple Clang 17 / Xcode 16.3); earlier drivers
+/// such as Apple Clang 16 lower `"probe-stack"="inline-asm"` as a call to a literal `_inline-asm`
+/// symbol (anomalyco/blood#1926). In-process `LibLlvm` and unversioned test banners return `true`.
+pub fn cc_inline_stack_probe_supported(cc: CcIdentity) -> bool {
+    if !cc.inline_stack_probe { return false }
+    if cc.backend is CcBackend.LibLlvm { return true }
+    let is_apple = blood.drive_core.clang_version_is_apple(cc.version)
+    let major = blood.drive_core.clang_version_major(cc.version)
+    match (is_apple, major) {
+        (.Some(true), .Some(m)) => m >= 17u64,
+        (.Some(false), .Some(m)) => m >= 18u64,
+        _ => true,
+    }
+}
+
 /// Run `cc_path <flag>` with the scrubbed compiler environment under `timeout_ns` (defaulting to
 /// [[blood.drive_core.CLANG_PROBE_TIMEOUT_NS]]), rejecting timed-out and non-zero exits.
 priv fn emit_cc_output(

@@ -1514,3 +1514,23 @@ test "ty_may_own_buf_shallow and stack_fn_needs_heap_rt treat Fn as non-owning" 
     f.counted = .Some(FnOwnership { slots: [], regs: [plain, plain, plain, bor], blocks: [] })
     assert !stack_fn_needs_heap_rt(types, f, 2u32, [.ByValue { reg: 3u32, convention: .Read }])
 }
+
+test "unit_stack_probe_attrs omits inline-asm on arm64 when inline_stack_probe is false" {
+    let no_inline = TargetCpuAttrs { cpu: "apple-m1", inline_stack_probe: false }
+    let mac_ir = unit_attrs_for(.Tables, .Aarch64MacOs, no_inline.clone())
+    assert !mac_ir.contains("\"probe-stack\"")
+    assert mac_ir.contains("\"stack-probe-size\"=\"16384\"")
+    assert mac_ir.contains("\"warn-stack-size\"=\"16777216\"")
+    assert mac_ir.contains("\"target-cpu\"=\"apple-m1\"")
+
+    let lin_arm = unit_attrs_for(.None, .Aarch64Linux, TargetCpuAttrs { inline_stack_probe: false })
+    assert !lin_arm.contains("\"probe-stack\"")
+    assert lin_arm.contains("\"stack-probe-size\"=\"4096\"")
+
+    // x86-64 supported inline-asm probing prior to LLVM 18 and keeps it unchanged.
+    let x64_ir = unit_attrs_for(.None, .X86_64Linux, TargetCpuAttrs { inline_stack_probe: false })
+    assert x64_ir.contains("\"probe-stack\"=\"inline-asm\"")
+
+    let merged = merge_target_cpu_attrs(no_inline, "+aes")
+    assert !merged.inline_stack_probe && merged.features == "+aes"
+}

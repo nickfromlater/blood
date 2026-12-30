@@ -7,7 +7,7 @@ namespace compiler;
 /// bitcode self-describing for ThinLTO backends across ELF `ld.lld`, Apple `ld64`, Windows
 /// `lld-link`, and `wasm-ld`. `"native"` is omitted because LLVM rejects `"target-cpu"="native"` in IR.
 @derive(Eq, bind.Pack)
-pub struct TargetCpuAttrs { cpu: str = "", features: str = "" }
+pub struct TargetCpuAttrs { cpu: str = "", features: str = "", inline_stack_probe: bool = true }
 
 /// Target SIMD feature tier derived once from `LlvmTarget` and Clang CPU flags.
 /// Prevents SelectionDAG crashes on `-O0`/`BLOOD_CPU=generic` while enabling native `vpshufb`/`tbl1`/`sha256h`.
