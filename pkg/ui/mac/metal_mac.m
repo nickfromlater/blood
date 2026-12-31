@@ -36,6 +36,10 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#if TARGET_OS_OSX
+#include <dlfcn.h>
+#include <zlib.h>
+#endif
 #include "ui_abi.h"
 #include "../ui_clips.h"
 
@@ -561,6 +565,8 @@ struct UiMetal {
     // One permit per frame in flight: a ring slot's CPU writes wait until the command buffer
     // that last read that slot has completed, so an upload never lands under a running GPU pass.
     dispatch_semaphore_t       inflight;
+    // Reusable offscreen completion semaphore (avoids per-frame dispatch_semaphore_create).
+    dispatch_semaphore_t       offscreen_done_sem;
     // One reusable signal per active command. Only the UI thread owns
     // tickets. A callback holds a group, never the UiMetal allocation.
     dispatch_group_t           gpu_done[RING_COUNT];
@@ -5758,10 +5764,31 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
     return p->state[pass] != nil;
 }
 
+// Process-wide immutable Metal device, built-in shader library, and compiled PSO cache.
+// Eliminates redundant Metal library/PSO compilation when headless visual verification opens
+// multiple device surfaces (or runs devices in parallel).
+static pthread_mutex_t g_shared_metal_mu = PTHREAD_MUTEX_INITIALIZER;
+static id<MTLDevice> g_shared_metal_device = nil;
+static UiMetalPipelines g_shared_ui_pipelines = {0};
+
 // No file or driver-cache prerequisite. A source edit made before regeneration, or
 // a device that rejects the offline library, takes the same MSL path as live reload.
 static bool open_ui_pipelines(UiMetal *m, char *diag, size_t cap) {
     UiMetalPipelines *p = &m->pipelines;
+    pthread_mutex_lock(&g_shared_metal_mu);
+    if (g_shared_ui_pipelines.library && g_shared_ui_pipelines.library.device == m->device &&
+        g_shared_ui_pipelines.state[PIPE_QUAD]) {
+        *p = g_shared_ui_pipelines;
+#ifdef UI_METAL_TEST
+        m->used_metallib = true;
+#endif
+        pthread_mutex_unlock(&g_shared_metal_mu);
+        return true;
+    }
+    pthread_mutex_unlock(&g_shared_metal_mu);
+
+    UiMetalPipelines fresh = {0};
+    bool used_offline = false;
 #if TARGET_OS_OSX
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     _Static_assert(sizeof(ui_metallib_source_hash) == sizeof(digest) + 1, "Metal source digest size");
@@ -5769,17 +5796,31 @@ static bool open_ui_pipelines(UiMetal *m, char *diag, size_t cap) {
     if (memcmp(digest, ui_metallib_source_hash, sizeof(digest)) == 0) {
         // Static bytes outlive the library; the empty destructor avoids a copy.
         dispatch_data_t data = dispatch_data_create(ui_metallib, sizeof(ui_metallib), NULL, ^{});
-        if (data) p->library = [m->device newLibraryWithData:data error:NULL];
-        if (p->library && build_pipeline(p, PIPE_QUAD, diag, cap)) {
-#ifdef UI_METAL_TEST
-            m->used_metallib = true;
-#endif
-            return true;
+        if (data) fresh.library = [m->device newLibraryWithData:data error:NULL];
+        if (fresh.library && build_pipeline(&fresh, PIPE_QUAD, diag, cap)) {
+            used_offline = true;
         }
     }
 #endif
-    p->library = source_library(m->device, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, cap);
-    return p->library && build_pipeline(p, PIPE_QUAD, diag, cap);
+    if (!used_offline) {
+        fresh.library = source_library(m->device, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, cap);
+        if (!fresh.library || !build_pipeline(&fresh, PIPE_QUAD, diag, cap)) {
+            return false;
+        }
+    }
+
+    pthread_mutex_lock(&g_shared_metal_mu);
+    if (!g_shared_ui_pipelines.library || g_shared_ui_pipelines.library.device != m->device) {
+        g_shared_ui_pipelines = fresh;
+    } else if (!g_shared_ui_pipelines.state[PIPE_QUAD]) {
+        g_shared_ui_pipelines.state[PIPE_QUAD] = fresh.state[PIPE_QUAD];
+    }
+    *p = g_shared_ui_pipelines;
+    pthread_mutex_unlock(&g_shared_metal_mu);
+#ifdef UI_METAL_TEST
+    m->used_metallib = used_offline;
+#endif
+    return p->library != nil && p->state[PIPE_QUAD] != nil;
 }
 
 // Reload validates all nine stages, including effects the current window hasn't used.
@@ -5812,10 +5853,25 @@ static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMeta
     bool added = false;
     for (UiPipeline i = 0; i < PIPE_COUNT; i++) {
         if (!needed[i] || out->state[i]) continue;
-        char diag[512];
-        if (!build_pipeline(out, i, diag, sizeof(diag))) {
-            fprintf(stderr, "ui metal PSO error: %s\n", diag);
-            return false;
+        // Fast path: reuse globally cached PSO when this renderer uses the shared built-in library.
+        bool from_shared = false;
+        pthread_mutex_lock(&g_shared_metal_mu);
+        if (out->library == g_shared_ui_pipelines.library && g_shared_ui_pipelines.state[i]) {
+            out->state[i] = g_shared_ui_pipelines.state[i];
+            from_shared = true;
+        }
+        pthread_mutex_unlock(&g_shared_metal_mu);
+        if (!from_shared) {
+            char diag[512];
+            if (!build_pipeline(out, i, diag, sizeof(diag))) {
+                fprintf(stderr, "ui metal PSO error: %s\n", diag);
+                return false;
+            }
+            pthread_mutex_lock(&g_shared_metal_mu);
+            if (out->library == g_shared_ui_pipelines.library && !g_shared_ui_pipelines.state[i]) {
+                g_shared_ui_pipelines.state[i] = out->state[i];
+            }
+            pthread_mutex_unlock(&g_shared_metal_mu);
         }
         added = true;
     }
@@ -6157,16 +6213,32 @@ static bool encode_blur_pass(id<MTLRenderPipelineState> blur_pso, id<MTLCommandB
 // of default device selection. Keep the OS choice on multi-GPU machines,
 // for headless/external devices, and on platforms without MTLCopyAllDevices.
 static id<MTLDevice> ui_default_device(void) {
+    pthread_mutex_lock(&g_shared_metal_mu);
+    if (g_shared_metal_device) {
+        id<MTLDevice> dev = g_shared_metal_device;
+        pthread_mutex_unlock(&g_shared_metal_mu);
+        return dev;
+    }
+    pthread_mutex_unlock(&g_shared_metal_mu);
+
+    id<MTLDevice> chosen = nil;
 #if TARGET_OS_OSX && defined(__arm64__)
     @autoreleasepool {
         NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
         if (devices.count == 1) {
             id<MTLDevice> only = devices.firstObject;
-            if (!only.isHeadless && !only.isRemovable) return only;
+            if (!only.isHeadless && !only.isRemovable) chosen = only;
         }
     }
 #endif
-    return MTLCreateSystemDefaultDevice();
+    if (!chosen) chosen = MTLCreateSystemDefaultDevice();
+    if (chosen) {
+        pthread_mutex_lock(&g_shared_metal_mu);
+        if (!g_shared_metal_device) g_shared_metal_device = chosen;
+        chosen = g_shared_metal_device;
+        pthread_mutex_unlock(&g_shared_metal_mu);
+    }
+    return chosen;
 }
 
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless) {
@@ -6206,7 +6278,8 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     m->direct_atlas_supported = device_supports_direct_atlas(m->device);
     m->queue = [m->device newCommandQueue];
     m->inflight = dispatch_semaphore_create(RING_COUNT);
-    if (!m->queue || !m->inflight) {
+    m->offscreen_done_sem = dispatch_semaphore_create(0);
+    if (!m->queue || !m->inflight || !m->offscreen_done_sem) {
         fprintf(stderr, "ui metal: no command queue or frame semaphore\n");
         ui_metal_destroy(m);
         return NULL;
@@ -7671,7 +7744,7 @@ uint64_t ui_metal_render_frame(
         // The block holds only signals and async_state, never m: a destroy racing the GPU may free
         // m before this handler runs. No early returns occur between enter and [cb commit].
         dispatch_semaphore_t sem = m->inflight;
-        dispatch_semaphore_t done_sem = use_offscreen ? dispatch_semaphore_create(0) : nil;
+        dispatch_semaphore_t done_sem = use_offscreen ? m->offscreen_done_sem : nil;
         dispatch_group_t slot_done = m->slot_done[ri];
         UiMetalAsyncState *astate = m->async_state;
         dispatch_group_enter(slot_done);
@@ -7724,6 +7797,7 @@ uint64_t ui_metal_render_frame(
                 if (dispatch_semaphore_wait(done_sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)FRAME_WAIT_NS)) == 0) {
                     completed = cb.status == MTLCommandBufferStatusCompleted;
                 } else {
+                    m->offscreen_done_sem = dispatch_semaphore_create(0);
                     fprintf(stderr, "ui metal: offscreen frame timed out waiting for GPU\n");
                 }
             } else {
@@ -7893,6 +7967,239 @@ static void swizzle_bgra_to_rgba_copy(const uint8_t *src, uint8_t *dst, size_t t
     swizzle_bgra_to_rgba_copy_scalar(src, dst, i, total);
 }
 
+#if TARGET_OS_OSX
+static inline void png_put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)(v);
+}
+
+typedef struct {
+    int   (*deflateInit2_fn)(z_streamp, int, int, int, int, int, const char *, int);
+    uLong (*deflateBound_fn)(z_streamp, uLong);
+    int   (*deflate_fn)(z_streamp, int);
+    int   (*deflateEnd_fn)(z_streamp);
+    uLong (*adler32_fn)(uLong, const Bytef *, uInt);
+    uLong (*adler32_combine_fn)(uLong, uLong, z_off_t);
+    uLong (*crc32_fn)(uLong, const Bytef *, uInt);
+    bool   ready;
+} DynZlib;
+
+static const DynZlib *ui_dyn_zlib(void) {
+    static DynZlib z = {0};
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/usr/lib/libz.1.dylib", RTLD_LAZY | RTLD_LOCAL);
+        if (!h) return;
+        z.deflateInit2_fn    = (int (*)(z_streamp, int, int, int, int, int, const char *, int))dlsym(h, "deflateInit2_");
+        z.deflateBound_fn    = (uLong (*)(z_streamp, uLong))dlsym(h, "deflateBound");
+        z.deflate_fn         = (int (*)(z_streamp, int))dlsym(h, "deflate");
+        z.deflateEnd_fn      = (int (*)(z_streamp))dlsym(h, "deflateEnd");
+        z.adler32_fn         = (uLong (*)(uLong, const Bytef *, uInt))dlsym(h, "adler32");
+        z.adler32_combine_fn = (uLong (*)(uLong, uLong, z_off_t))dlsym(h, "adler32_combine");
+        z.crc32_fn           = (uLong (*)(uLong, const Bytef *, uInt))dlsym(h, "crc32");
+        z.ready = z.deflateInit2_fn && z.deflateBound_fn && z.deflate_fn && z.deflateEnd_fn &&
+                  z.adler32_fn && z.adler32_combine_fn && z.crc32_fn;
+    });
+    return z.ready ? &z : NULL;
+}
+
+typedef struct {
+    uint8_t *data;
+    size_t   len;
+    uLong    adler;
+    z_off_t  raw_len;
+    bool     ok;
+} PngStripe;
+
+// 8-core parallel RFC-2083/1950 PNG encoder reading directly from unified-memory BGRA
+// (single-pass ARM64 NEON BGRA->RGBA) or pre-swizzled RGBA without ImageIO/ColorSync overhead.
+static CFMutableDataRef encode_png_parallel_fast(
+    const uint8_t *src,
+    size_t src_bpr,
+    bool src_is_bgra,
+    uint32_t w,
+    uint32_t h
+) {
+    const DynZlib *dz = ui_dyn_zlib();
+    if (!dz || !src || w == 0u || h == 0u || (size_t)w > (SIZE_MAX - 1u) / 4u) return NULL;
+    size_t row_bytes = (size_t)w * 4u;
+    size_t filt_row = row_bytes + 1u;
+    if ((size_t)h > (SIZE_MAX / filt_row)) return NULL;
+
+    uint32_t n_stripes = 1u;
+    if ((uint64_t)w * (uint64_t)h >= 65536uLL && h >= 128u) {
+        n_stripes = h / 64u;
+        if (n_stripes > 8u) n_stripes = 8u;
+        if (n_stripes < 1u) n_stripes = 1u;
+    }
+
+    PngStripe stripes[8];
+    memset(stripes, 0, sizeof(stripes));
+    PngStripe *stripes_ptr = stripes;
+
+    void (^work)(size_t) = ^(size_t si) {
+        uint32_t y0 = (uint32_t)(((uint64_t)h * (uint64_t)si) / (uint64_t)n_stripes);
+        uint32_t y1 = (uint32_t)(((uint64_t)h * (uint64_t)(si + 1u)) / (uint64_t)n_stripes);
+        uint32_t rows = y1 - y0;
+        if (rows == 0u) {
+            stripes_ptr[si].adler = dz->adler32_fn(0L, Z_NULL, 0);
+            stripes_ptr[si].ok = true;
+            return;
+        }
+        uint8_t *row_buf = (uint8_t *)malloc(filt_row);
+        if (!row_buf) return;
+
+        z_stream zs;
+        memset(&zs, 0, sizeof(zs));
+        if (dz->deflateInit2_fn(&zs, Z_BEST_SPEED, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY,
+                                ZLIB_VERSION, (int)sizeof(z_stream)) != Z_OK) {
+            free(row_buf);
+            return;
+        }
+
+        size_t raw_stripe = (size_t)rows * filt_row;
+        size_t out_cap = (size_t)dz->deflateBound_fn(&zs, (uLong)raw_stripe) + 64u;
+        uint8_t *out_buf = (uint8_t *)malloc(out_cap);
+        if (!out_buf) {
+            dz->deflateEnd_fn(&zs);
+            free(row_buf);
+            return;
+        }
+
+        uLong ad = dz->adler32_fn(0L, Z_NULL, 0);
+        size_t out_used = 0u;
+        bool ok = true;
+        bool is_last_stripe = (si + 1u == (size_t)n_stripes);
+
+        for (uint32_t y = y0; y < y1; y++) {
+            const uint8_t *srow = src + (size_t)y * src_bpr;
+            row_buf[0] = 0u; // PNG Filter: None
+            if (src_is_bgra) {
+                swizzle_bgra_to_rgba_copy(srow, row_buf + 1u, row_bytes);
+            } else {
+                memcpy(row_buf + 1u, srow, row_bytes);
+            }
+            ad = dz->adler32_fn(ad, row_buf, (uInt)filt_row);
+
+            zs.next_in = row_buf;
+            zs.avail_in = (uInt)filt_row;
+            int flush = (y + 1u == y1) ? (is_last_stripe ? Z_FINISH : Z_SYNC_FLUSH) : Z_NO_FLUSH;
+
+            for (;;) {
+                if (out_cap - out_used < 256u) {
+                    size_t next_cap = out_cap * 2u;
+                    uint8_t *nb = (uint8_t *)realloc(out_buf, next_cap);
+                    if (!nb) { ok = false; break; }
+                    out_buf = nb;
+                    out_cap = next_cap;
+                }
+                zs.next_out = out_buf + out_used;
+                zs.avail_out = (uInt)(out_cap - out_used);
+                int ret = dz->deflate_fn(&zs, flush);
+                out_used = out_cap - (size_t)zs.avail_out;
+                if (flush == Z_FINISH) {
+                    if (ret == Z_STREAM_END) break;
+                    if (ret != Z_OK && ret != Z_BUF_ERROR) { ok = false; break; }
+                } else {
+                    if (ret != Z_OK && ret != Z_BUF_ERROR) { ok = false; break; }
+                    if (zs.avail_in == 0u && zs.avail_out > 0u) break;
+                }
+            }
+            if (!ok) break;
+        }
+
+        dz->deflateEnd_fn(&zs);
+        free(row_buf);
+        if (!ok) {
+            free(out_buf);
+            return;
+        }
+        stripes_ptr[si].data = out_buf;
+        stripes_ptr[si].len = out_used;
+        stripes_ptr[si].adler = ad;
+        stripes_ptr[si].raw_len = (z_off_t)raw_stripe;
+        stripes_ptr[si].ok = true;
+    };
+
+    if (n_stripes == 1u) {
+        work(0u);
+    } else {
+        dispatch_apply(n_stripes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), work);
+    }
+
+    size_t deflate_len = 0u;
+    bool all_ok = true;
+    for (uint32_t i = 0u; i < n_stripes; i++) {
+        if (!stripes[i].ok) { all_ok = false; break; }
+        deflate_len += stripes[i].len;
+    }
+
+    CFMutableDataRef out_data = NULL;
+    if (all_ok && deflate_len <= (size_t)UINT32_MAX - 6u) {
+        size_t idat_payload_len = 2u + deflate_len + 4u;
+        size_t total_len = 8u + 25u + 13u + 12u + idat_payload_len + 12u;
+        out_data = CFDataCreateMutable(NULL, (CFIndex)total_len);
+        if (out_data) {
+            CFDataSetLength(out_data, (CFIndex)total_len);
+            uint8_t *dst = (uint8_t *)CFDataGetMutableBytePtr(out_data);
+            size_t pos = 0u;
+
+            static const uint8_t sig[8] = { 137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u };
+            memcpy(dst + pos, sig, 8u); pos += 8u;
+
+            png_put_be32(dst + pos, 13u); pos += 4u;
+            uint8_t *ihdr_start = dst + pos;
+            memcpy(dst + pos, "IHDR", 4u); pos += 4u;
+            png_put_be32(dst + pos, w); pos += 4u;
+            png_put_be32(dst + pos, h); pos += 4u;
+            dst[pos++] = 8u;
+            dst[pos++] = 6u;
+            dst[pos++] = 0u;
+            dst[pos++] = 0u;
+            dst[pos++] = 0u;
+            uLong ihdr_crc = dz->crc32_fn(dz->crc32_fn(0L, Z_NULL, 0), ihdr_start, 17u);
+            png_put_be32(dst + pos, (uint32_t)ihdr_crc); pos += 4u;
+
+            static const uint8_t srgb_chunk[13] = {
+                0u, 0u, 0u, 1u, 's', 'R', 'G', 'B', 0u, 0xAEu, 0xCEu, 0x1Cu, 0xE9u
+            };
+            memcpy(dst + pos, srgb_chunk, sizeof(srgb_chunk)); pos += sizeof(srgb_chunk);
+
+            png_put_be32(dst + pos, (uint32_t)idat_payload_len); pos += 4u;
+            uint8_t *idat_type = dst + pos;
+            memcpy(dst + pos, "IDAT", 4u); pos += 4u;
+            dst[pos++] = 0x78u;
+            dst[pos++] = 0x01u;
+            uLong total_adler = dz->adler32_fn(0L, Z_NULL, 0);
+            for (uint32_t i = 0u; i < n_stripes; i++) {
+                if (stripes[i].len > 0u) {
+                    memcpy(dst + pos, stripes[i].data, stripes[i].len);
+                    pos += stripes[i].len;
+                }
+                if (stripes[i].raw_len > 0) {
+                    total_adler = dz->adler32_combine_fn(total_adler, stripes[i].adler, stripes[i].raw_len);
+                }
+            }
+            png_put_be32(dst + pos, (uint32_t)total_adler); pos += 4u;
+            uLong idat_crc = dz->crc32_fn(dz->crc32_fn(0L, Z_NULL, 0), idat_type, (uInt)(4u + idat_payload_len));
+            png_put_be32(dst + pos, (uint32_t)idat_crc); pos += 4u;
+
+            static const uint8_t iend[12] = {
+                0u, 0u, 0u, 0u, 'I', 'E', 'N', 'D', 0xAEu, 0x42u, 0x60u, 0x82u
+            };
+            memcpy(dst + pos, iend, 12u); pos += 12u;
+        }
+    }
+
+    for (uint32_t i = 0u; i < n_stripes; i++) {
+        free(stripes[i].data);
+    }
+    return out_data;
+}
+#endif
+
 static CFDataRef ui_metal_encode_png_cached(UiMetal *m) {
     if (!m) return NULL;
     if (m->offscreen_gen != 0uLL && m->png_cache != NULL && m->png_cache_gen == m->offscreen_gen) {
@@ -7906,6 +8213,22 @@ static CFDataRef ui_metal_encode_png_cached(UiMetal *m) {
         size_t bpr = (size_t)w * 4u;
         if ((size_t)h > SIZE_MAX / bpr) return NULL;
         size_t total = bpr * (size_t)h;
+        const uint8_t *lin = offscreen_linear_bytes_for(m, (uint32_t)w, (uint32_t)h);
+
+#if TARGET_OS_OSX
+        // Fast path: 8-core parallel libz + ARM64 NEON direct from unified-memory linear Metal buffer!
+        if (lin) {
+            CFMutableDataRef fast_png = encode_png_parallel_fast(lin, bpr, true, (uint32_t)w, (uint32_t)h);
+            if (fast_png && CFDataGetLength(fast_png) > 0) {
+                if (m->png_cache) CFRelease(m->png_cache);
+                m->png_cache = fast_png;
+                m->png_cache_gen = m->offscreen_gen;
+                return m->png_cache;
+            }
+            if (fast_png) CFRelease(fast_png);
+        }
+#endif
+
         if (m->png_readback_cap < total) {
             uint8_t *nb = (uint8_t *)realloc(m->png_readback_buf, total);
             if (!nb) return NULL;
@@ -7913,13 +8236,23 @@ static CFDataRef ui_metal_encode_png_cached(UiMetal *m) {
             m->png_readback_cap = total;
         }
         uint8_t *px = m->png_readback_buf;
-        const uint8_t *lin = offscreen_linear_bytes_for(m, (uint32_t)w, (uint32_t)h);
         if (lin) {
             swizzle_bgra_to_rgba_copy(lin, px, total);
         } else {
             [m->offscreen_tex getBytes:px bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
             swizzle_bgra_to_rgba_in_place(px, total);
         }
+
+#if TARGET_OS_OSX
+        CFMutableDataRef fallback_fast = encode_png_parallel_fast(px, bpr, false, (uint32_t)w, (uint32_t)h);
+        if (fallback_fast && CFDataGetLength(fallback_fast) > 0) {
+            if (m->png_cache) CFRelease(m->png_cache);
+            m->png_cache = fallback_fast;
+            m->png_cache_gen = m->offscreen_gen;
+            return m->png_cache;
+        }
+        if (fallback_fast) CFRelease(fallback_fast);
+#endif
 
         if (!m->png_srgb_space) {
             m->png_srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -8022,7 +8355,7 @@ static bool ensure_offscreen_rendered(UiMetal *m) {
                 // Hand one permit to cb's completion handler so if it times out, the ring slot stays
                 // accounted for until the GPU finishes; ui_metal_render_frame already advanced ring_ix.
                 dispatch_semaphore_t sem = m->inflight;
-                dispatch_semaphore_t done_sem = dispatch_semaphore_create(0);
+                dispatch_semaphore_t done_sem = m->offscreen_done_sem;
                 handed_permit_to_cb = true;
                 [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull done) {
                     if (done.status != MTLCommandBufferStatusCompleted) {
@@ -8041,6 +8374,7 @@ static bool ensure_offscreen_rendered(UiMetal *m) {
                     if (dispatch_semaphore_wait(done_sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)FRAME_WAIT_NS)) == 0) {
                         completed = cb.status == MTLCommandBufferStatusCompleted;
                     } else {
+                        m->offscreen_done_sem = dispatch_semaphore_create(0);
                         fprintf(stderr, "ui metal: offscreen replay command buffer timed out\n");
                     }
                 } else {
@@ -8235,6 +8569,25 @@ uint64_t ui_metal_screenshot_region_png(
                 return 0uLL;
             }
             size_t total = bpr * (size_t)rh;
+            const uint8_t *lin = offscreen_linear_bytes_for(m, tex_w, tex_h);
+#if TARGET_OS_OSX
+            // Zero-copy fast path for unannotated crops straight out of unified Metal linear RAM!
+            if (lin && annot_count == 0u) {
+                size_t src_bpr = (size_t)tex_w * 4u;
+                const uint8_t *src_base = lin + (size_t)ry * src_bpr + (size_t)rx * 4u;
+                CFMutableDataRef fast_crop = encode_png_parallel_fast(src_base, src_bpr, true, rw, rh);
+                if (fast_crop && CFDataGetLength(fast_crop) > 0) {
+                    if (m->png_region_cache) CFRelease(m->png_region_cache);
+                    m->png_region_cache = fast_crop;
+                    m->png_region_gen = m->offscreen_gen;
+                    m->png_region_key = key;
+                    png = m->png_region_cache;
+                } else if (fast_crop) {
+                    CFRelease(fast_crop);
+                }
+            }
+            if (!png) {
+#endif
             if (m->png_readback_cap < total) {
                 uint8_t *nb = (uint8_t *)realloc(m->png_readback_buf, total);
                 if (!nb) {
@@ -8245,7 +8598,6 @@ uint64_t ui_metal_screenshot_region_png(
                 m->png_readback_cap = total;
             }
             uint8_t *px = m->png_readback_buf;
-            const uint8_t *lin = offscreen_linear_bytes_for(m, tex_w, tex_h);
             if (lin) {
                 size_t src_bpr = (size_t)tex_w * 4u;
                 const uint8_t *src_base = lin + (size_t)ry * src_bpr + (size_t)rx * 4u;
@@ -8259,6 +8611,17 @@ uint64_t ui_metal_screenshot_region_png(
             if (annot_count > 0u) {
                 draw_annot_boxes_rgba(px, rw, rh, rx, ry, annots, annot_count);
             }
+#if TARGET_OS_OSX
+            CFMutableDataRef fast_ann = encode_png_parallel_fast(px, bpr, false, rw, rh);
+            if (fast_ann && CFDataGetLength(fast_ann) > 0) {
+                if (m->png_region_cache) CFRelease(m->png_region_cache);
+                m->png_region_cache = fast_ann;
+                m->png_region_gen = m->offscreen_gen;
+                m->png_region_key = key;
+                png = m->png_region_cache;
+            } else {
+                if (fast_ann) CFRelease(fast_ann);
+#endif
             if (!m->png_srgb_space) {
                 m->png_srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
             }
@@ -8297,6 +8660,10 @@ uint64_t ui_metal_screenshot_region_png(
             } else if (data) {
                 CFRelease(data);
             }
+#if TARGET_OS_OSX
+            }
+            }
+#endif
         }
     }
     release_windowed_offscreen(m, true);
@@ -8513,6 +8880,7 @@ void ui_metal_destroy(UiMetal *m) {
     m->icon_atlas_prev = nil;
     m->icon_atlas_size = 0u;
     m->inflight = nil;
+    m->offscreen_done_sem = nil;
     for (uint32_t i = 0; i < RING_COUNT; i++) {
         m->slots[i] = (InstanceSlot){0};
         m->icon_stage[i] = nil;

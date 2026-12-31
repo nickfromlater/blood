@@ -514,7 +514,7 @@ pub fn pixel_order_raw(order: ui.PixelOrder) -> u64 {
 /// or `pkg/ui/win` on Windows. Capability-gated methods return `0` cleanly when the corresponding
 /// `CAP_*` bit is unset.
 @derive(abi.C)
-pub extern service WindowHost {
+pub shareable extern service WindowHost {
     // --- Core (implemented on macOS & Linux) ---
     /// Returns the bitmask of `CAP_*` flags supported by the linked platform host.
     fn capabilities() -> u64 = "blood_ui_capabilities"
